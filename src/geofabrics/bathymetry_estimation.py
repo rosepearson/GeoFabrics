@@ -1248,6 +1248,7 @@ class ChannelCharacteristics:
         -----
         Missing DEM elevations are returned as NaN. If the central search
         window contains no valid ground elevations, ``min_z_centre`` is NaN.
+        Flattened DEM arrays are reused for all transects within this call.
         Elevations in metres.
         """
 
@@ -1278,6 +1279,10 @@ class ChannelCharacteristics:
         ).transpose()
         veg_tree = scipy.spatial.KDTree(xy_in)
 
+        if not cross_sections.empty:
+            gnd_values = self.gnd_dem.z.data.flatten()
+            veg_values = self.veg_dem.z.data.flatten()
+
         # cycle through each transect - calculate sample points then look up
         for index, row in cross_sections.iterrows():
             # Calculate xx, and yy points to sample at
@@ -1287,12 +1292,12 @@ class ChannelCharacteristics:
 
             # Sample the vegetation elevations at along the transect
             distances, indices = veg_tree.query(xy_points)
-            elevations = self.veg_dem.z.data.flatten()[indices]
+            elevations = veg_values[indices]
             cross_section_elevations["veg_elevations"].append(elevations)
 
             # Sample the ground elevations at along the transect
             distances, indices = gnd_tree.query(xy_points)
-            elevations = self.gnd_dem.z.data.flatten()[indices]
+            elevations = gnd_values[indices]
             cross_section_elevations["gnd_elevations"].append(elevations)
 
             # Find the min elevation along the middle of each cross section
