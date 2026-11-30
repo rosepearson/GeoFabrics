@@ -5,8 +5,83 @@ import geopandas
 import numpy
 import pytest
 import xarray
+from shapely.geometry import LineString, box
 
-from geofabrics.bathymetry_estimation import ChannelCharacteristics
+from geofabrics.bathymetry_estimation import (
+    ChannelCharacteristics,
+    InterpolateMeasuredElevations,
+    node_centred_reach_cross_section,
+)
+
+
+def test_node_centred_cross_sections_use_single_channel_geometry():
+    channel = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (2, 0)])], index=[42], crs=2193
+    )
+
+    sections = node_centred_reach_cross_section(channel, transect_radius=1)
+
+    assert [list(line.coords) for line in sections.geometry] == [
+        [(0, -1), (0, 0), (0, 1)],
+        [(2, -1), (2, 0), (2, 1)],
+    ]
+    assert sections.crs == channel.crs
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_node_centred_cross_sections_require_one_geometry(count):
+    channel = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (2, 0)])] * count, crs=2193
+    )
+
+    with pytest.raises(ValueError):
+        node_centred_reach_cross_section(channel, transect_radius=1)
+
+
+def test_thalweg_centred_spacing_uses_single_thalweg():
+    interpolator = object.__new__(InterpolateMeasuredElevations)
+    interpolator.thalweg = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (0, 2)])], index=[42], crs=2193
+    )
+    sections = geopandas.GeoDataFrame(
+        geometry=[LineString([(-2, 1), (2, 1)])], crs=2193
+    )
+
+    interpolator.thalweg_centred_spacing(2, sections)
+
+    assert sections["Thalweg ratio"].item() == 0.5
+    assert [point.x for point in sections["Sections"].item().geoms] == [
+        -2,
+        -1,
+        0,
+        1,
+        2,
+    ]
+
+
+def test_create_cross_sections_from_single_thalweg():
+    interpolator = object.__new__(InterpolateMeasuredElevations)
+    interpolator.thalweg = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (0, 4)])], index=[42], crs=2193
+    )
+    interpolator.riverbanks = geopandas.GeoDataFrame(
+        geometry=[
+            LineString([(-1, 0), (-1, 4)]),
+            LineString([(1, 0), (1, 4)]),
+        ],
+        crs=2193,
+    )
+    interpolator.cross_section_spacing = 2
+    river_polygon = geopandas.GeoDataFrame(geometry=[box(-1, -1, 1, 5)], crs=2193)
+
+    sections = interpolator.create_cross_sections_from_thalweg(river_polygon)
+
+    assert len(sections) == 3
+    assert [list(line.coords) for line in sections.geometry] == [
+        [(1, 0), (0, 0), (-1, 0)],
+        [(1, 2), (0, 2), (-1, 2)],
+        [(1, 4), (0, 4), (-1, 4)],
+    ]
 
 
 @pytest.mark.parametrize("lazy", [False, True])

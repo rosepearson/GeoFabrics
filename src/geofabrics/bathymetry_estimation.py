@@ -51,6 +51,11 @@ def node_centred_reach_cross_section(
     sampled_channel
         The sampled channel defined as a single polyline. Any branches described
         separately.
+
+    Raises
+    ------
+    ValueError
+        If ``sampled_channel`` does not contain exactly one geometry.
     """
 
     cross_sections_dict = {
@@ -62,12 +67,7 @@ def node_centred_reach_cross_section(
         "mid_y": [],
     }
 
-    assert len(sampled_channel) == 1, (
-        "Expect only one polyline "
-        f"geometry per channel. Instead got {len(sampled_channel)}"
-    )
-
-    x_array, y_array = sampled_channel.iloc[0].geometry.xy
+    x_array, y_array = sampled_channel.geometry.item().xy
     for i in range(len(x_array)):
         # calculate slope along segment
         if i == 0:
@@ -828,7 +828,7 @@ class InterpolateMeasuredElevations:
         number_samples
             The number of samples along each cross section."""
 
-        intersection_points = cross_sections.intersection(self.thalweg.iloc[0].geometry)
+        intersection_points = cross_sections.intersection(self.thalweg.geometry.item())
 
         # Calculate the normalised thalweg location at each measured section
         def calculate_normalised_thalweg_location(thalweg_point, geometry):
@@ -1024,12 +1024,13 @@ class InterpolateMeasuredElevations:
                 row.interpolate(normalised_sample_locations, normalized=True)
             )
         )
+        thalweg = self.thalweg.geometry.item()
 
         # Calculate the maximum required cross section with
         max_bank_width = max_bank_width_multiplier * numpy.max(
             [
                 self.riverbanks.distance(shapely.geometry.Point(point)).max()
-                for point in self.thalweg.iloc[0].geometry.coords
+                for point in thalweg.coords
             ]
         )
 
@@ -1043,7 +1044,7 @@ class InterpolateMeasuredElevations:
             cross_sections.explode(index_parts=True).index.get_level_values(1) == 0
         ].reset_index(drop=True)
         # Check all intersect with the thalweg
-        if not cross_sections.explode().intersects(self.thalweg.iloc[0].geometry).all():
+        if not cross_sections.explode().intersects(thalweg).all():
             self.logger.warning(
                 "Not all cross section segments intersect the Thalweg. Dropping "
                 "those not intersecting the thalweg. Could be due to concavities "
@@ -1051,9 +1052,7 @@ class InterpolateMeasuredElevations:
                 "satisfactory."
             )
             cross_sections = cross_sections.explode(index_parts=False)[
-                cross_sections.explode(index_parts=False).intersects(
-                    self.thalweg.iloc[0].geometry
-                )
+                cross_sections.explode(index_parts=False).intersects(thalweg)
             ].reset_index(drop=True)
         return cross_sections
 
