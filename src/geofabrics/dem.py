@@ -34,6 +34,7 @@ import scipy.spatial
 from . import geometry
 
 RBF_CACHE_SIZE = 1000
+NEIGHBOUR_QUERY_BATCH_SIZE = 10_000
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -3613,6 +3614,12 @@ def read_file_with_pdal(
     return pdal_pipeline
 
 
+def _validate_query_shape(xy_out):
+    """Require one pair of coordinates per query."""
+    if numpy.shape(xy_out) != (len(xy_out), 2):
+        raise ValueError("xy_out must have shape (n, 2)")
+
+
 def roughness_from_points(
     point_cloud: numpy.ndarray,
     xy_out: numpy.ndarray,
@@ -3648,39 +3655,59 @@ def roughness_from_points(
     -------
     numpy.ndarray
         Roughness estimates with one value per query. Queries with no nearby
-        points are set to NaN.
+        points are set to NaN. An empty query returns an empty array of
+        ``options["raster_type"]``.
+
+    Raises
+    ------
+    ValueError
+        If ``xy_out`` does not have shape ``(n, 2)`` or ``xy_ground`` has a
+        different length.
 
     Notes
     -----
     X/Y coordinates and ``options["radius"]`` must use the same planar
     coordinate units. Z and ground values must use the same vertical units.
     Non-finite point values are not filtered and may propagate to the result.
+    Neighbours are queried in batches of up to 10,000 locations to limit
+    temporary memory use. For an empty query, the tree is not built and
+    ``radius`` and ``eps`` are not validated.
     """
 
-    assert len(xy_out) == len(xy_ground), (
-        f"xy_out and xy_ground arrays differ in length: {len(xy_out)} vs "
-        "{len(xy_ground)}"
-    )
+    _validate_query_shape(xy_out)
+    if len(xy_out) != len(xy_ground):
+        raise ValueError(
+            f"xy_out and xy_ground arrays differ in length: {len(xy_out)} vs "
+            f"{len(xy_ground)}"
+        )
+    if len(xy_out) == 0:
+        return numpy.empty(0, dtype=options["raster_type"])
 
+    radius = options["radius"]
     xy_in = numpy.empty((len(point_cloud), 2))
     xy_in[:, 0] = point_cloud["X"]
     xy_in[:, 1] = point_cloud["Y"]
 
     tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
-    tree_index_list = tree.query_ball_point(xy_out, r=options["radius"], eps=eps)
     z_out = numpy.zeros(len(xy_out), dtype=options["raster_type"])
 
-    for i, (near_indicies, ground) in enumerate(zip(tree_index_list, xy_ground)):
-        if len(near_indicies) == 0:  # Set NaN if no values in search region
-            z_out[i] = numpy.nan
-        else:
-            height = numpy.mean(point_cloud["Z"][near_indicies]) - ground
-            std = numpy.std(point_cloud["Z"][near_indicies])
-            parameters = options["parameters"]
+    for start in range(0, len(xy_out), NEIGHBOUR_QUERY_BATCH_SIZE):
+        stop = start + NEIGHBOUR_QUERY_BATCH_SIZE
+        tree_index_list = tree.query_ball_point(xy_out[start:stop], r=radius, eps=eps)
+        for i, (near_indicies, ground) in enumerate(
+            zip(tree_index_list, xy_ground[start:stop]), start=start
+        ):
+            if len(near_indicies) == 0:  # Set NaN if no values in search region
+                z_out[i] = numpy.nan
+            else:
+                height = numpy.mean(point_cloud["Z"][near_indicies]) - ground
+                std = numpy.std(point_cloud["Z"][near_indicies])
+                parameters = options["parameters"]
 
-            # if building/plantation - set value based on classification
-            # Empirical relationship between mean and standard deviation above ground.
-            z_out[i] = max(std * parameters["std"], height * parameters["mean"])
+                # if building/plantation - set value based on classification
+                # Empirical relationship between mean and standard deviation above ground.
+                z_out[i] = max(std * parameters["std"], height * parameters["mean"])
+        del tree_index_list
     return z_out
 
 
@@ -3711,35 +3738,52 @@ def elevation_from_points(
     -------
     numpy.ndarray
         One interpolated elevation per query. A query with no points in its
-        radius returns NaN.
+        radius returns NaN. An empty query returns an empty array of
+        ``options["raster_type"]``.
+
+    Raises
+    ------
+    ValueError
+        If ``xy_out`` does not have shape ``(n, 2)``.
 
     Notes
     -----
     X/Y coordinates and ``options["radius"]`` must use the same planar
     coordinate units. Z values are returned in their input vertical units.
     Non-finite point values are not filtered and may propagate.
+    Neighbours are queried in batches of up to 10,000 locations to limit
+    temporary memory use. For an empty query, the tree is not built and
+    ``radius`` and ``eps`` are not validated.
     """
 
+    _validate_query_shape(xy_out)
+    if len(xy_out) == 0:
+        return numpy.empty(0, dtype=options["raster_type"])
+
+    radius = options["radius"]
     xy_in = numpy.empty((len(point_cloud), 2))
     xy_in[:, 0] = point_cloud["X"]
     xy_in[:, 1] = point_cloud["Y"]
 
     tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
-    tree_index_list = tree.query_ball_point(
-        xy_out, r=options["radius"], eps=eps
-    )  # , eps=0.2)
     z_out = numpy.zeros(len(xy_out), dtype=options["raster_type"])
 
-    for i, (near_indices, point) in enumerate(zip(tree_index_list, xy_out)):
-        near_points = tree.data[near_indices]
-        near_z = point_cloud["Z"][near_indices]
+    for start in range(0, len(xy_out), NEIGHBOUR_QUERY_BATCH_SIZE):
+        stop = start + NEIGHBOUR_QUERY_BATCH_SIZE
+        tree_index_list = tree.query_ball_point(xy_out[start:stop], r=radius, eps=eps)
+        for i, (near_indices, point) in enumerate(
+            zip(tree_index_list, xy_out[start:stop]), start=start
+        ):
+            near_points = tree.data[near_indices]
+            near_z = point_cloud["Z"][near_indices]
 
-        z_out[i] = point_elevation(
-            near_z=near_z,
-            near_points=near_points,
-            point=point,
-            options=options,
-        )
+            z_out[i] = point_elevation(
+                near_z=near_z,
+                near_points=near_points,
+                point=point,
+                options=options,
+            )
+        del tree_index_list
     return z_out
 
 
