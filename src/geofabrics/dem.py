@@ -100,6 +100,12 @@ def clip_mask(arr, geometry, chunk_size, invert=False):
     return mask
 
 
+def _masked_grid_coordinates(x, y, mask):
+    """Return coordinates of selected raster cells in row-major order."""
+    rows, columns = numpy.nonzero(mask)
+    return numpy.asarray(x)[columns], numpy.asarray(y)[rows]
+
+
 class CoarseDem:
     """A class to manage coarse or background DEMs in the catchment context
 
@@ -262,10 +268,7 @@ class CoarseDem:
             land_dem = dem.rio.clip(self._extents["land"].geometry.values, drop=True)
             # get coarse DEM points on land
             mask = land_dem.notnull().values
-            grid_x, grid_y = numpy.meshgrid(land_dem.x, land_dem.y)
-
-            land_x = grid_x[mask]
-            land_y = grid_y[mask]
+            land_x, land_y = _masked_grid_coordinates(land_dem.x, land_dem.y, mask)
             land_z = land_dem.values[mask]
         else:  # If there is no DEM outside LiDAR/exclusion_extent and on land
             land_x = []
@@ -282,10 +285,9 @@ class CoarseDem:
             if self.set_foreshore:
                 foreshore_dem = foreshore_dem.where(foreshore_dem <= 0, 0)
             mask = foreshore_dem.notnull().values
-            grid_x, grid_y = numpy.meshgrid(foreshore_dem.x, foreshore_dem.y)
-
-            foreshore_x = grid_x[mask]
-            foreshore_y = grid_y[mask]
+            foreshore_x, foreshore_y = _masked_grid_coordinates(
+                foreshore_dem.x, foreshore_dem.y, mask
+            )
             foreshore_z = foreshore_dem.values[mask]
         else:  # If there is no DEM outside LiDAR/exclusion_extent and on foreshore
             foreshore_x = []
@@ -863,8 +865,8 @@ class HydrologicallyConditionedDem(DemBase):
                 transform=mask.rio.transform(),
             )
             edge_dem = edge_dem.rio.clip(edge_geometry.geometry)  # Reclip to inbounds
-        grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
         mask = edge_dem.notnull().values
+        edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
 
         edge_points = numpy.empty(
             [mask.sum().sum()],
@@ -875,8 +877,8 @@ class HydrologicallyConditionedDem(DemBase):
             ],
         )
 
-        edge_points["X"] = grid_x[mask]
-        edge_points["Y"] = grid_y[mask]
+        edge_points["X"] = edge_x
+        edge_points["Y"] = edge_y
         edge_points["Z"] = edge_dem.values[mask]
 
         return edge_points
@@ -910,6 +912,7 @@ class HydrologicallyConditionedDem(DemBase):
         # Otherwise clip to mask and extract non-nan values
         edge_dem = self._raw_dem.z.where(mask)
         mask = edge_dem.notnull().values
+        edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
 
         edge_points = numpy.empty(
             [mask.sum().sum()],
@@ -920,9 +923,8 @@ class HydrologicallyConditionedDem(DemBase):
             ],
         )
 
-        grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
-        edge_points["X"] = grid_x[mask]
-        edge_points["Y"] = grid_y[mask]
+        edge_points["X"] = edge_x
+        edge_points["Y"] = edge_y
         edge_points["Z"] = edge_dem.values[mask]
 
         return edge_points
@@ -1277,15 +1279,17 @@ class HydrologicallyConditionedDem(DemBase):
         offshore_dem.lidar_source.data[:] = self.SOURCE_CLASSIFICATION["no data"]
         offshore_dem = offshore_dem.rio.clip(offshore_no_dense_data.geometry)
 
-        grid_x, grid_y = numpy.meshgrid(offshore_dem.x, offshore_dem.y)
         mask = offshore_dem.z.notnull().values
+        offshore_x, offshore_y = _masked_grid_coordinates(
+            offshore_dem.x, offshore_dem.y, mask
+        )
 
         # Set up the interpolation function
         self.logger.info("Offshore interpolation")
         flat_z_masked = self._interpolate_elevation_points(
             point_cloud=offshore_points,
-            flat_x_array=grid_x[mask],
-            flat_y_array=grid_y[mask],
+            flat_x_array=offshore_x,
+            flat_y_array=offshore_y,
             method=method,
         )
         flat_z = offshore_dem.z.values.flatten()
@@ -1414,18 +1418,17 @@ class HydrologicallyConditionedDem(DemBase):
 
         if include_edges:
             # Get edge points - from DEM
-            edge_roi = region_to_rasterise.dissolve().buffer(
-                self.catchment_geometry.resolution
-            )
+            dissolved_region = region_to_rasterise.dissolve()
+            edge_roi = dissolved_region.buffer(self.catchment_geometry.resolution)
             edge_dem = self._dem.rio.clip_box(*tuple(edge_roi.total_bounds))
             edge_dem = edge_dem.rio.clip(edge_roi)
             edge_dem = edge_dem.rio.clip(
-                region_to_rasterise.dissolve().geometry,
+                dissolved_region.geometry,
                 invert=True,
             )
             # Define the edge points
-            grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
             mask = edge_dem.z.notnull().values
+            edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
             # Define edge points and heights
             edge_points = numpy.empty(
                 [mask.sum().sum()],
@@ -1435,8 +1438,8 @@ class HydrologicallyConditionedDem(DemBase):
                     ("Z", geometry.RASTER_TYPE),
                 ],
             )
-            edge_points["X"] = grid_x[mask]
-            edge_points["Y"] = grid_y[mask]
+            edge_points["X"] = edge_x
+            edge_points["Y"] = edge_y
             edge_points["Z"] = edge_dem.z.values[mask]
 
             # Combine the estimated and edge points
@@ -1605,9 +1608,8 @@ class HydrologicallyConditionedDem(DemBase):
 
         # Tempoarily save the adjacent points from the DEM - ensure no NaN through NN interpolation
         if include_edges:
-            edge_roi = region_to_rasterise.dissolve().buffer(
-                self.catchment_geometry.resolution
-            )
+            dissolved_region = region_to_rasterise.dissolve()
+            edge_roi = dissolved_region.buffer(self.catchment_geometry.resolution)
             edge_dem = self._dem.rio.clip_box(*tuple(edge_roi.total_bounds))
             # edge_dem = edge_dem.rio.clip(edge_roi)
             self._write_netcdf_conventions_in_place(
@@ -1619,7 +1621,7 @@ class HydrologicallyConditionedDem(DemBase):
                 drop=True,
             )
             edge_dem = edge_dem.rio.clip(
-                region_to_rasterise.dissolve().geometry,
+                dissolved_region.geometry,
                 invert=True,
                 drop=True,
             )
@@ -2796,11 +2798,10 @@ class PatchDem(LidarBase):
         else:
             roi = self.catchment_geometry.catchment
         try:  # Use try catch as otherwise crash if patch does not overlap roi
-            patch = patch.rio.clip_box(
-                *tuple(roi.buffer(patch_resolution).total_bounds)
-            )
+            buffered_roi = roi.buffer(patch_resolution)
+            patch = patch.rio.clip_box(*tuple(buffered_roi.total_bounds))
             patch = patch.where(
-                clip_mask(patch, roi.buffer(patch_resolution).geometry, self.chunk_size)
+                clip_mask(patch, buffered_roi.geometry, self.chunk_size)
             )
         except (  # If exception skip and proceed to the next patch
             rioxarray.exceptions.NoDataInBounds,

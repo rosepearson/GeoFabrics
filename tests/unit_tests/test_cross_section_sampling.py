@@ -5,8 +5,9 @@ import geopandas
 import numpy
 import pytest
 import xarray
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, MultiPolygon, Point, box
 
+from geofabrics import bathymetry_estimation
 from geofabrics.bathymetry_estimation import (
     ChannelCharacteristics,
     InterpolateMeasuredElevations,
@@ -154,3 +155,67 @@ def test_cross_section_sampling_flattens_each_dem_once(section_count):
 
     assert ground.z.data.flatten_calls == min(section_count, 1)
     assert vegetation.z.data.flatten_calls == min(section_count, 1)
+
+
+def test_river_polygon_is_buffered_once_for_all_cross_sections(monkeypatch):
+    sampler = ChannelCharacteristics(None, None, 2, 1)
+    sections = geopandas.GeoDataFrame(
+        {
+            "mid_x": [0, 0, 0, 0],
+            "mid_y": [0, 1, 5, 0.5],
+            "nx": [1, 1, 1, 1],
+            "ny": [0, 0, 0, 0],
+            "first_bank_i": [0, 0, 0, 0],
+            "last_bank_i": [2, 2, 2, 2],
+        },
+        geometry=[
+            LineString([(-5, 0), (5, 0)]),
+            LineString([(-5, 1), (5, 1)]),
+            LineString([(-5, 5), (5, 5)]),
+            LineString([(-5, 0.5), (0, 0.5)]),
+        ],
+        crs=2193,
+    )
+    polygon = geopandas.GeoDataFrame(
+        geometry=[MultiPolygon([box(-3, -1, -1, 2), box(1, -1, 3, 2)])],
+        crs=2193,
+    )
+    monkeypatch.setattr(
+        bathymetry_estimation,
+        "node_centred_reach_cross_section",
+        lambda **kwargs: sections,
+    )
+    monkeypatch.setattr(sampler, "sample_cross_sections", lambda **kwargs: None)
+    monkeypatch.setattr(
+        sampler, "_estimate_water_level_and_slope", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        sampler,
+        "variable_thresholded_widths_from_centre_within_radius",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(sampler, "_create_flat_water_polygon", lambda **kwargs: polygon)
+    monkeypatch.setattr(sampler, "_smooth_widths_and_thresholds", lambda **kwargs: None)
+    original_buffer = geopandas.GeoDataFrame.buffer
+    buffer_calls = []
+
+    def record_buffer(frame, *args, **kwargs):
+        if frame is polygon:
+            buffer_calls.append(args[0])
+        return original_buffer(frame, *args, **kwargs)
+
+    monkeypatch.setattr(geopandas.GeoDataFrame, "buffer", record_buffer)
+    result, _ = sampler.estimate_width_and_slope(
+        aligned_channel=None,
+        threshold=1,
+        max_threshold=2,
+        cross_section_radius=2,
+        search_radius=1,
+        min_channel_width=1,
+    )
+
+    assert buffer_calls == [0.1]
+    assert result["river_polygon_midpoint"].iloc[0].equals_exact(Point(-2, 0), 1e-12)
+    assert result["river_polygon_midpoint"].iloc[1].equals_exact(Point(-2, 1), 1e-12)
+    assert result["river_polygon_midpoint"].iloc[2].is_empty
+    assert result["river_polygon_midpoint"].iloc[3].equals_exact(Point(-2, 0.5), 1e-12)

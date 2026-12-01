@@ -2229,35 +2229,20 @@ class ChannelCharacteristics:
     def _apply_river_polygon_midpoint(
         self,
         row: pandas.core.series.Series,
-        river_polygon: geopandas.geodataframe.GeoDataFrame,
+        buffered_river_polygon: shapely.geometry.base.BaseGeometry,
     ):
-        """Generate a line for each width for visualisation.
+        """Find the river polygon intersection nearest the cross-section midpoint.
 
         Parameters
         ----------
-
-        mid_x
-            The x centre of the transect.
-        mid_x
-            The y centre of the transect.
-        nx
-            Transect normal x-component.
-        ny
-            Transect normal y-component.
-        first_bank_i
-            The index of the first bank along the transect.
-        last_bank_i
-            The index of the last bank along the transect.
+        row
+            Cross-section geometry and its estimated midpoint.
+        buffered_river_polygon
+            River polygon buffered to include the start and end cross-sections.
         """
-        intersections = row.geometry.intersection(
-            river_polygon.buffer(self.resolution / 10).iloc[0]
-        )
+        intersections = row.geometry.intersection(buffered_river_polygon)
         if isinstance(intersections, shapely.geometry.multilinestring.MultiLineString):
-            intersections = list(
-                row.geometry.intersection(
-                    river_polygon.buffer(self.resolution / 10).iloc[0]
-                ).geoms
-            )
+            intersections = list(intersections.geoms)
             min_distance_index = -1
             min_distance = row.geometry.length
             for index, intersection in enumerate(intersections):
@@ -2453,8 +2438,9 @@ class ChannelCharacteristics:
 
         # Midpoints of the river polygon - buffer slightly to ensure intersection at the
         # start and end
+        buffered_river_polygon = river_polygon.buffer(self.resolution / 10).iloc[0]
         cross_sections["river_polygon_midpoint"] = cross_sections.apply(
-            lambda row: self._apply_river_polygon_midpoint(row, river_polygon),
+            lambda row: self._apply_river_polygon_midpoint(row, buffered_river_polygon),
             axis=1,
         )
         # Optional outputs
