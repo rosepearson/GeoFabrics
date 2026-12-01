@@ -106,6 +106,31 @@ def _masked_grid_coordinates(x, y, mask):
     return numpy.asarray(x)[columns], numpy.asarray(y)[rows]
 
 
+def _grid_query_coordinates(dim_x, dim_y, output_mask):
+    """Build row-major query coordinates, optionally only for selected cells."""
+    if output_mask is None:
+        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
+        return numpy.concatenate(
+            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
+        ).transpose()
+    if output_mask.shape != (len(dim_y), len(dim_x)):
+        raise ValueError("output_mask must match the raster grid shape")
+    if output_mask.dtype != numpy.dtype(bool):
+        raise ValueError("output_mask must be boolean")
+    x, y = _masked_grid_coordinates(dim_x, dim_y, output_mask)
+    return numpy.column_stack((x, y))
+
+
+def _scatter_grid_results(values, dim_x, dim_y, output_mask):
+    """Restore selected results to their raster positions."""
+    shape = (len(dim_y), len(dim_x))
+    if output_mask is None:
+        return values.reshape(shape)
+    result = numpy.full(shape, numpy.nan, dtype=values.dtype)
+    result[output_mask] = values
+    return result
+
+
 class CoarseDem:
     """A class to manage coarse or background DEMs in the catchment context
 
@@ -1055,6 +1080,10 @@ class HydrologicallyConditionedDem(DemBase):
 
         # Define the region to rasterise
         region_to_rasterise = self.calculate_offshore_no_data()
+        no_values_mask = self._dem.z.isnull() & clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        no_values_mask.load()
 
         # cycle through index chunks - and collect in a delayed array
         self.logger.info("Running over ocean chunked")
@@ -1070,7 +1099,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = no_values_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1105,6 +1135,7 @@ class HydrologicallyConditionedDem(DemBase):
                             points=chunk_offshore_points,
                             edge_points=chunk_coast_edge_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1116,12 +1147,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy only where no offshore data
-        no_values_mask = self._dem.z.isnull() & clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        no_values_mask.load()
         self._dem["z"] = self._dem.z.where(~no_values_mask, elevations)
         mask = ~(no_values_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -1470,6 +1495,11 @@ class HydrologicallyConditionedDem(DemBase):
 
         self.logger.info(f"Preparing {[len(chunked_dim_x), len(chunked_dim_y)]} chunks")
 
+        region_mask = clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        region_mask.load()
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(f"Running over {label} chunked")
         delayed_chunked_matrix = []
@@ -1484,7 +1514,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = region_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1511,6 +1542,7 @@ class HydrologicallyConditionedDem(DemBase):
                             dim_y=dim_y,
                             tile_points=river_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1522,12 +1554,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy everyhere within the region to rasterise
-        region_mask = clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        region_mask.load()
         self._dem["z"] = self._dem.z.where(~region_mask, elevations)
         mask = ~(region_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -1717,6 +1743,11 @@ class HydrologicallyConditionedDem(DemBase):
 
         self.logger.info(f"Preparing {[len(chunked_dim_x), len(chunked_dim_y)]} chunks")
 
+        polygon_mask = clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        polygon_mask.load()
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(
             "Running over points chunked - nearest of points & edge points"
@@ -1733,7 +1764,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = polygon_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1770,6 +1802,7 @@ class HydrologicallyConditionedDem(DemBase):
                             points=points,
                             edge_points=edge_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1781,12 +1814,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy everyhere within the region to rasterise
-        polygon_mask = clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        polygon_mask.load()
         self._dem["z"] = self._dem.z.where(~polygon_mask, elevations)
         mask = ~(polygon_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -2269,7 +2296,8 @@ class RawDem(LidarBase):
             self._dem.z, region_to_rasterise.geometry, chunk_size=self.chunk_size
         )
         no_values_mask = self._dem.z.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -2312,10 +2340,8 @@ class RawDem(LidarBase):
                 )
 
                 # Return empty if no files
-                if (
-                    len(chunk_lidar_files) == 0
-                    or not no_values_mask.sel(x=dim_x, y=dim_y).any()
-                ):
+                chunk_output_mask = output_mask.sel(x=dim_x, y=dim_y).values
+                if len(chunk_lidar_files) == 0 or not chunk_output_mask.any():
                     self.logger.debug(
                         "\t\tReturning empty tile as no LiDAR or out of ROI"
                     )
@@ -2343,6 +2369,7 @@ class RawDem(LidarBase):
                             dim_y=dim_y,
                             tile_points=chunk_points,
                             options=raster_options,
+                            output_mask=chunk_output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -2352,11 +2379,11 @@ class RawDem(LidarBase):
 
         # Combine chunks into a dataset
         elevation = dask.array.block(delayed_chunked_matrix)
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["z"] = self._dem.z.where(mask, elevation)
 
         dataset_mapping = self.metadata["instructions"]["dataset_mapping"]["lidar"]
-        mask = ~(no_values_mask & roi_mask & self._dem.z.notnull())
+        mask = ~(output_mask & self._dem.z.notnull())
         self._dem["lidar_source"] = self._dem.lidar_source.where(
             mask, dataset_mapping[lidar_name]
         )
@@ -2396,7 +2423,8 @@ class RawDem(LidarBase):
             return False
         roi_mask = clip_mask(self._dem.z, region_to_rasterise.geometry, chunk_size=None)
         no_values_mask = self._dem.z.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -2419,15 +2447,16 @@ class RawDem(LidarBase):
             dim_y=self._dem.y,
             tile_points=tile_points,
             options=options,
+            output_mask=output_mask.values,
         )
         elevation = raster_values.reshape((len(self._dem.y), len(self._dem.x)))
 
         # Add data to existing DEM
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["z"] = self._dem.z.where(mask, elevation)
 
         dataset_mapping = self.metadata["instructions"]["dataset_mapping"]["lidar"]
-        mask = ~(no_values_mask & roi_mask & self._dem.z.notnull())
+        mask = ~(output_mask & self._dem.z.notnull())
         self._dem["lidar_source"] = self._dem.lidar_source.where(
             mask, dataset_mapping[lidar_name]
         )
@@ -2444,6 +2473,7 @@ class RawDem(LidarBase):
         dim_y: numpy.ndarray,
         tile_points: numpy.ndarray,
         options: dict,
+        output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give elevation. Does not require a tile
         index file."""
@@ -2462,11 +2492,7 @@ class RawDem(LidarBase):
                 "ignored."
             )
             return
-        # Get the grided locations overwhich to perform IDW
-        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-        xy_out = numpy.concatenate(
-            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-        ).transpose()
+        xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
 
         # Perform the specified rasterisation over the grid locations
         z_flat = elevation_from_points(
@@ -2474,7 +2500,7 @@ class RawDem(LidarBase):
             xy_out=xy_out,
             options=options,
         )
-        grid_z = z_flat.reshape(grid_x.shape)
+        grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
         return grid_z
 
@@ -3291,7 +3317,8 @@ class RoughnessDem(LidarBase):
             self._dem.z, region_to_rasterise.geometry, chunk_size=self.chunk_size
         )
         no_values_mask = self._dem.zo.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {dataset_name}"
             )
@@ -3331,10 +3358,8 @@ class RoughnessDem(LidarBase):
                 )
 
                 # Return empty if no files
-                if (
-                    len(chunk_lidar_files) == 0
-                    or not no_values_mask.sel(x=dim_x, y=dim_y).any()
-                ):
+                chunk_output_mask = output_mask.sel(x=dim_x, y=dim_y).values
+                if len(chunk_lidar_files) == 0 or not chunk_output_mask.any():
                     self.logger.debug(
                         "\t\tReturning empty tile as no LiDAR or out of ROI"
                     )
@@ -3365,6 +3390,7 @@ class RoughnessDem(LidarBase):
                             tile_points=chunk_points,
                             xy_ground=xy_ground,
                             options=raster_options,
+                            output_mask=chunk_output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=geometry.RASTER_TYPE,
@@ -3373,7 +3399,7 @@ class RoughnessDem(LidarBase):
             delayed_chunked_matrix.append(delayed_chunked_x)
         # Combine chunks and add to dataset
         roughness = dask.array.block(delayed_chunked_matrix)
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["zo"] = self._dem.zo.where(mask, roughness)
         self._write_netcdf_conventions_in_place(self._dem, self.catchment_geometry.crs)
         return True
@@ -3406,7 +3432,8 @@ class RoughnessDem(LidarBase):
                 f"No area to the region to rasterise, so do not try add {lidar_name}"
             )
             return False
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -3430,13 +3457,14 @@ class RoughnessDem(LidarBase):
             tile_points=tile_array,
             xy_ground=self._dem.z.data.flatten(),
             options=options,
+            output_mask=output_mask.values,
         )
         roughness = raster_values.reshape(
             (len(self._dem.y.data), len(self._dem.x.data))
         )
 
         # Add to dataset
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["zo"] = self._dem.zo.where(mask, roughness)
         self._write_netcdf_conventions_in_place(self._dem, self.catchment_geometry.crs)
         return True
@@ -3448,6 +3476,7 @@ class RoughnessDem(LidarBase):
         xy_ground: numpy.ndarray,
         tile_points: numpy.ndarray,
         options: dict,
+        output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give roughness. Does not require a tile
         index file."""
@@ -3466,11 +3495,9 @@ class RoughnessDem(LidarBase):
                 " ignored."
             )
             return
-        # Get the locations overwhich to estimate roughness
-        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-        xy_out = numpy.concatenate(
-            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-        ).transpose()
+        xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+        if output_mask is not None:
+            xy_ground = xy_ground[output_mask.flatten()]
 
         # Perform roughness estimation within the extents of the tile
         z_flat = roughness_from_points(
@@ -3479,7 +3506,7 @@ class RoughnessDem(LidarBase):
             xy_ground=xy_ground,
             options=options,
         )
-        grid_z = z_flat.reshape(grid_x.shape)
+        grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
         return grid_z
 
@@ -4277,6 +4304,7 @@ def roughness_over_chunk(
     tile_points: numpy.ndarray,
     xy_ground: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Calculate a roughness raster for one chunk of LiDAR points.
 
@@ -4295,6 +4323,9 @@ def roughness_over_chunk(
         Roughness options, including ``lidar_classifications_to_keep``,
         optional ``elevation_range``, and the options required by
         :func:`roughness_from_points`.
+    output_mask
+        Optional boolean grid selecting cells to calculate. Unselected cells
+        are returned as NaN. The complete point cloud remains available.
 
     Returns
     -------
@@ -4308,12 +4339,10 @@ def roughness_over_chunk(
     output roughness uses the input elevation units.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(tile_points) == 0:
@@ -4333,6 +4362,8 @@ def roughness_over_chunk(
     # Check again - if no points return an array of NaN
     if len(tile_points) == 0:
         return grid_z
+    if output_mask is not None:
+        xy_ground = xy_ground[output_mask.flatten()]
     # Perform the point cloud roughness estimation method over chunk
     z_flat = roughness_from_points(
         point_cloud=tile_points,
@@ -4340,7 +4371,7 @@ def roughness_over_chunk(
         xy_ground=xy_ground,
         options=options,
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
@@ -4350,6 +4381,7 @@ def elevation_over_chunk(
     dim_y: numpy.ndarray,
     tile_points: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Interpolate LiDAR elevations onto one chunk's raster grid.
 
@@ -4364,6 +4396,9 @@ def elevation_over_chunk(
     options
         Interpolation options, including ``radius`` and ``raster_type``;
         optional classification and elevation-range filters are also applied.
+    output_mask
+        Optional boolean grid selecting cells to interpolate. Unselected cells
+        are returned as NaN. The complete point cloud remains available.
 
     Returns
     -------
@@ -4378,12 +4413,10 @@ def elevation_over_chunk(
     explicitly filtered.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(tile_points) == 0:
@@ -4412,7 +4445,7 @@ def elevation_over_chunk(
     z_flat = elevation_from_points(
         point_cloud=tile_points, xy_out=xy_out, options=options
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
@@ -4423,6 +4456,7 @@ def elevation_over_chunk_from_nearest(
     points: numpy.ndarray,
     edge_points: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Interpolate nearest-point elevations onto one chunk's raster grid.
 
@@ -4439,6 +4473,9 @@ def elevation_over_chunk_from_nearest(
     options
         Nearest-point interpolation options, including
         ``k_nearest_neighbours``, ``use_edge``, and ``raster_type``.
+    output_mask
+        Optional boolean grid selecting cells to interpolate. Unselected cells
+        are returned as NaN. Both complete point sets remain available.
 
     Returns
     -------
@@ -4454,12 +4491,10 @@ def elevation_over_chunk_from_nearest(
     samples; ``None`` is not supported when ``points`` is also empty.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(points) == 0 and len(edge_points) == 0:
@@ -4471,7 +4506,7 @@ def elevation_over_chunk_from_nearest(
     z_flat = elevation_from_nearest_points(
         point_cloud=points, edge_point_cloud=edge_points, xy_out=xy_out, options=options
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
