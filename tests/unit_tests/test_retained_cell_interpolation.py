@@ -347,9 +347,6 @@ def test_hydrological_workflow_uses_its_final_mask(points, monkeypatch, tmp_path
         "Pipeline",
         lambda *args: SimpleNamespace(execute=lambda: None),
     )
-    monkeypatch.setattr(
-        dem, "delayed_load_tiles_in_chunk", dask.delayed(lambda **kwargs: points)
-    )
     elevation_points = SimpleNamespace(
         polygons=polygon, points_array=points, points={"width": numpy.array([2.0])}
     )
@@ -370,6 +367,20 @@ def test_hydrological_workflow_uses_its_final_mask(points, monkeypatch, tmp_path
         function_name = "elevation_from_nearest_points"
     original = getattr(dem, function_name)
     queries = []
+    loads = []
+    tree_builds = []
+    original_tree = dem.scipy.spatial.KDTree
+
+    def load(**kwargs):
+        loads.append(kwargs)
+        return points
+
+    def build_tree(*args, **kwargs):
+        tree_builds.append(len(args[0]))
+        return original_tree(*args, **kwargs)
+
+    monkeypatch.setattr(dem, "delayed_load_tiles_in_chunk", dask.delayed(load))
+    monkeypatch.setattr(dem.scipy.spatial, "KDTree", build_tree)
 
     def record(*args, **kwargs):
         queries.extend(map(tuple, kwargs["xy_out"]))
@@ -402,6 +413,9 @@ def test_hydrological_workflow_uses_its_final_mask(points, monkeypatch, tmp_path
     )
     grid_x, grid_y = numpy.meshgrid(x, y)
     assert sorted(queries) == sorted(zip(grid_x[eligible], grid_y[eligible]))
+    assert len(loads) == 1
+    assert loads[0]["chunk_region_to_tile"] is None
+    assert tree_builds == [len(points)]
     filled = eligible & ~numpy.isnan(baseline)
     label = 2 if kind == "ocean" else 3
     numpy.testing.assert_array_equal(result.data_source, numpy.where(filled, label, 9))

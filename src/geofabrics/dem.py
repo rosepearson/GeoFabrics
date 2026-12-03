@@ -25,12 +25,14 @@ import pandas
 import shapely
 import dask
 import dask.array
+from dask.sizeof import sizeof
 import json
 import abc
 import gc
 import logging
 import scipy.interpolate
 import scipy.spatial
+from dataclasses import dataclass
 from . import geometry
 
 RBF_CACHE_SIZE = 1000
@@ -972,6 +974,10 @@ class HydrologicallyConditionedDem(DemBase):
         Typically if the point data is in MSL (mean sea level), it will be close
         enough.
 
+        Temporary LAZ decoding and KD-tree construction are shared by all
+        active chunks in the stage's Dask graph. Worker processes may hold
+        separate copies; the temporary LAZ rounding is retained.
+
         Parameters
         ----------
         ocean_points
@@ -1085,6 +1091,27 @@ class HydrologicallyConditionedDem(DemBase):
         )
         no_values_mask.load()
 
+        offshore_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[offshore_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+        coast_edge_points = (
+            delayed_prepare_feature_points(
+                delayed_load_tiles_in_chunk(
+                    lidar_files=[coast_edge_file],
+                    source_crs=crs,
+                    chunk_region_to_tile=None,
+                    crs=crs,
+                )
+            )
+            if use_edge
+            else None
+        )
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info("Running over ocean chunked")
         delayed_chunked_matrix = []
@@ -1110,30 +1137,14 @@ class HydrologicallyConditionedDem(DemBase):
                         )
                     )
                     continue
-                # Load in points
-                chunk_offshore_points = delayed_load_tiles_in_chunk(
-                    lidar_files=[offshore_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-                if use_edge:
-                    chunk_coast_edge_points = delayed_load_tiles_in_chunk(
-                        lidar_files=[coast_edge_file],
-                        source_crs=raster_options["crs"],
-                        chunk_region_to_tile=None,
-                        crs=raster_options["crs"],
-                    )
-                else:
-                    chunk_coast_edge_points = None
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk_from_nearest(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            points=chunk_offshore_points,
-                            edge_points=chunk_coast_edge_points,
+                            prepared_points=offshore_points,
+                            prepared_edge_points=coast_edge_points,
                             options=raster_options,
                             output_mask=output_mask,
                         ),
@@ -1398,6 +1409,10 @@ class HydrologicallyConditionedDem(DemBase):
         When ``include_edges`` is true, existing DEM samples just outside the
         polygons are added to the interpolation input to constrain the edges.
 
+        The complete temporary LAZ point cloud and its KD-tree are prepared
+        once as shared dependencies of the stage's active chunks. Separate
+        workers may hold copies. Temporary LAZ rounding is retained.
+
         Parameters
         ----------
         elevations
@@ -1500,6 +1515,15 @@ class HydrologicallyConditionedDem(DemBase):
         )
         region_mask.load()
 
+        river_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[lidar_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(f"Running over {label} chunked")
         delayed_chunked_matrix = []
@@ -1526,21 +1550,13 @@ class HydrologicallyConditionedDem(DemBase):
                     )
                     continue
 
-                # Load in points
-                river_points = delayed_load_tiles_in_chunk(
-                    lidar_files=[lidar_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            tile_points=river_points,
+                            prepared_points=river_points,
                             options=raster_options,
                             output_mask=output_mask,
                         ),
@@ -1579,6 +1595,11 @@ class HydrologicallyConditionedDem(DemBase):
         The requested number of nearest points is selected separately from the
         supplied elevations and, when enabled, from edge samples in the current
         DEM. The current DEM is updated in place. All CRS should be the same.
+
+        Complete feature and edge point clouds are decoded from temporary LAZ
+        files and indexed once as shared dependencies of the stage's active
+        chunks. Separate workers may hold copies. Temporary LAZ rounding and
+        global nearest-neighbour searches are retained.
 
         Parameters
         ----------
@@ -1748,6 +1769,27 @@ class HydrologicallyConditionedDem(DemBase):
         )
         polygon_mask.load()
 
+        prepared_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[points_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+        prepared_edge_points = (
+            delayed_prepare_feature_points(
+                delayed_load_tiles_in_chunk(
+                    lidar_files=[edge_file],
+                    source_crs=crs,
+                    chunk_region_to_tile=None,
+                    crs=crs,
+                )
+            )
+            if include_edges
+            else None
+        )
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(
             "Running over points chunked - nearest of points & edge points"
@@ -1776,31 +1818,14 @@ class HydrologicallyConditionedDem(DemBase):
                     )
                     continue
 
-                # Load in points
-                points = delayed_load_tiles_in_chunk(
-                    lidar_files=[points_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-                if include_edges:
-                    edge_points = delayed_load_tiles_in_chunk(
-                        lidar_files=[edge_file],
-                        source_crs=raster_options["crs"],
-                        chunk_region_to_tile=None,
-                        crs=raster_options["crs"],
-                    )
-                else:
-                    edge_points = None
-
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk_from_nearest(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            points=points,
-                            edge_points=edge_points,
+                            prepared_points=prepared_points,
+                            prepared_edge_points=prepared_edge_points,
                             options=raster_options,
                             output_mask=output_mask,
                         ),
@@ -3745,6 +3770,7 @@ def elevation_from_points(
     options: dict,
     eps: float = 0,
     leaf_size: int = 10,
+    tree: scipy.spatial.KDTree | None = None,
 ) -> numpy.ndarray:
     """Estimate elevations from all points within a search radius.
 
@@ -3760,7 +3786,10 @@ def elevation_from_points(
     eps
         Approximation tolerance passed to the KD-tree radius query.
     leaf_size
-        KD-tree leaf size; affects query performance, not results.
+        KD-tree leaf size when building a tree; affects query performance, not results.
+    tree
+        Optional reusable KD-tree built from the same point coordinates in the
+        same order as ``point_cloud``. Neither input may be modified during reuse.
 
     Returns
     -------
@@ -3789,11 +3818,11 @@ def elevation_from_points(
         return numpy.empty(0, dtype=options["raster_type"])
 
     radius = options["radius"]
-    xy_in = numpy.empty((len(point_cloud), 2))
-    xy_in[:, 0] = point_cloud["X"]
-    xy_in[:, 1] = point_cloud["Y"]
-
-    tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
+    if tree is None:
+        xy_in = numpy.empty((len(point_cloud), 2))
+        xy_in[:, 0] = point_cloud["X"]
+        xy_in[:, 1] = point_cloud["Y"]
+        tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
     z_out = numpy.zeros(len(xy_out), dtype=options["raster_type"])
 
     for start in range(0, len(xy_out), NEIGHBOUR_QUERY_BATCH_SIZE):
@@ -3822,6 +3851,8 @@ def elevation_from_nearest_points(
     options: dict,
     eps: float = 0,
     leaf_size: int = 10,
+    tree: scipy.spatial.KDTree | None = None,
+    edge_tree: scipy.spatial.KDTree | None = None,
 ) -> numpy.ndarray:
     """Estimate elevations from the nearest points, optionally including edge points.
 
@@ -3840,7 +3871,11 @@ def elevation_from_nearest_points(
     eps
         Approximation tolerance passed to each KD-tree query.
     leaf_size
-        KD-tree leaf size; affects query performance, not results.
+        KD-tree leaf size when building trees; affects query performance, not results.
+    tree, edge_tree
+        Optional reusable KD-trees built from their corresponding point clouds,
+        with identical coordinates and point ordering. The inputs must not be
+        modified during reuse.
 
     Returns
     -------
@@ -3872,17 +3907,19 @@ def elevation_from_nearest_points(
         )
         z_out = numpy.ones(len(xy_out), dtype=options["raster_type"]) * numpy.nan
         return z_out
-    xy_in = numpy.empty((len(point_cloud), 2))
-    xy_in[:, 0] = point_cloud["X"]
-    xy_in[:, 1] = point_cloud["Y"]
-    tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
+    if tree is None:
+        xy_in = numpy.empty((len(point_cloud), 2))
+        xy_in[:, 0] = point_cloud["X"]
+        xy_in[:, 1] = point_cloud["Y"]
+        tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
     tree_distance_list, tree_index_list = tree.query(xy_out, k=k, eps=eps)
 
     if options["use_edge"]:
-        xy_in = numpy.empty((len(edge_point_cloud), 2))
-        xy_in[:, 0] = edge_point_cloud["X"]
-        xy_in[:, 1] = edge_point_cloud["Y"]
-        edge_tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
+        if edge_tree is None:
+            xy_in = numpy.empty((len(edge_point_cloud), 2))
+            xy_in[:, 0] = edge_point_cloud["X"]
+            xy_in[:, 1] = edge_point_cloud["Y"]
+            edge_tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
         edge_tree_distance_list, edge_tree_index_list = edge_tree.query(
             xy_out, k=k, eps=eps
         )
@@ -4298,6 +4335,91 @@ def load_tiles_in_chunk(
     return lidar_points
 
 
+@dataclass(frozen=True)
+class _PreparedFeaturePoints:
+    points: numpy.ndarray
+    tree: scipy.spatial.KDTree | None
+
+
+@sizeof.register(_PreparedFeaturePoints)
+def _sizeof_prepared_feature_points(prepared: _PreparedFeaturePoints) -> int:
+    """Include retained arrays in Dask's estimate, excluding native tree nodes."""
+    size = object.__sizeof__(prepared) + sizeof(prepared.points)
+    if prepared.tree is not None:
+        size += sizeof(prepared.tree)
+        size += sum(
+            sizeof(array)
+            for array in (
+                prepared.tree.data,
+                prepared.tree.indices,
+                prepared.tree.mins,
+                prepared.tree.maxes,
+            )
+        )
+    return size
+
+
+def _prepare_feature_points(points: numpy.ndarray) -> _PreparedFeaturePoints:
+    """Build one tree from decoded feature points without changing their order."""
+    if len(points) == 0:
+        return _PreparedFeaturePoints(points, None)
+    xy = numpy.empty((len(points), 2))
+    xy[:, 0] = points["X"]
+    xy[:, 1] = points["Y"]
+    return _PreparedFeaturePoints(points, scipy.spatial.KDTree(xy, leafsize=10))
+
+
+def _feature_elevation_over_chunk(
+    dim_x: numpy.ndarray,
+    dim_y: numpy.ndarray,
+    prepared_points: _PreparedFeaturePoints,
+    options: dict,
+    output_mask: numpy.ndarray | None = None,
+    prepared_edge_points: _PreparedFeaturePoints | None = None,
+) -> numpy.ndarray:
+    """Query shared feature trees, retaining the existing radius/nearest semantics.
+
+    The point clouds have already passed through the temporary LAZ round-trip.
+    These shared Dask dependencies are scoped to this feature-stage graph, not a
+    persistent worker cache. Workers may receive separate copies of the inputs.
+    """
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
+    points = prepared_points.points
+    if "k_nearest_neighbours" in options:
+        if options["use_edge"] and prepared_edge_points is None:
+            raise ValueError("Edge points are required when use_edge is true")
+        edge_points = (
+            prepared_edge_points.points if prepared_edge_points is not None else None
+        )
+        if len(points) == 0 and (edge_points is None or len(edge_points) == 0):
+            logger.debug("The latest feature chunk has no data and is being ignored.")
+            return grid_z
+        z_flat = elevation_from_nearest_points(
+            point_cloud=points,
+            edge_point_cloud=edge_points,
+            xy_out=xy_out,
+            options=options,
+            tree=prepared_points.tree,
+            edge_tree=(
+                prepared_edge_points.tree if prepared_edge_points is not None else None
+            ),
+        )
+    else:
+        if len(points) == 0:
+            logger.debug("The latest feature chunk has no data and is being ignored.")
+            return grid_z
+        z_flat = elevation_from_points(
+            point_cloud=points,
+            xy_out=xy_out,
+            options=options,
+            tree=prepared_points.tree,
+        )
+    return _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
+
+
 def roughness_over_chunk(
     dim_x: numpy.ndarray,
     dim_y: numpy.ndarray,
@@ -4524,3 +4646,6 @@ delayed_elevation_over_chunk_from_nearest = dask.delayed(
 
 """ Wrap the `load_tiles_in_chunk` routine in dask.delayed """
 delayed_load_tiles_in_chunk = dask.delayed(load_tiles_in_chunk)
+
+delayed_prepare_feature_points = dask.delayed(_prepare_feature_points)
+delayed_feature_elevation_over_chunk = dask.delayed(_feature_elevation_over_chunk)
