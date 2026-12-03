@@ -4,7 +4,7 @@ pytest_plugins = ("pytester",)
 
 
 def test_integration_reruns_only_exhausted_osm_downloads(pytester):
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parent.parent.parent
     pytester.makeconftest(
         f"import sys\nsys.path.insert(0, {str(repo_root)!r})\n"
         "pytest_plugins = ['tests.conftest']\n"

@@ -2,6 +2,9 @@
 """
 This module contains classes associated with loading, generating, and combining
 DEMs.
+
+Function-level logging uses a shared logger configured once per process at
+module import, rather than during per-cell calculations.
 """
 
 # IMPORTANT: Import pdal FIRST on Windows to avoid DLL loading conflicts
@@ -22,15 +25,21 @@ import pandas
 import shapely
 import dask
 import dask.array
+from dask.sizeof import sizeof
 import json
 import abc
 import gc
 import logging
 import scipy.interpolate
 import scipy.spatial
+from dataclasses import dataclass
 from . import geometry
 
 RBF_CACHE_SIZE = 1000
+NEIGHBOUR_QUERY_BATCH_SIZE = 10_000
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.DEBUG)
 
 
 def chunk_mask(mask, chunk_size):
@@ -91,6 +100,37 @@ def clip_mask(arr, geometry, chunk_size, invert=False):
     if chunk_size is not None:
         mask.data = chunk_mask(mask.data, chunk_size)
     return mask
+
+
+def _masked_grid_coordinates(x, y, mask):
+    """Return coordinates of selected raster cells in row-major order."""
+    rows, columns = numpy.nonzero(mask)
+    return numpy.asarray(x)[columns], numpy.asarray(y)[rows]
+
+
+def _grid_query_coordinates(dim_x, dim_y, output_mask):
+    """Build row-major query coordinates, optionally only for selected cells."""
+    if output_mask is None:
+        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
+        return numpy.concatenate(
+            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
+        ).transpose()
+    if output_mask.shape != (len(dim_y), len(dim_x)):
+        raise ValueError("output_mask must match the raster grid shape")
+    if output_mask.dtype != numpy.dtype(bool):
+        raise ValueError("output_mask must be boolean")
+    x, y = _masked_grid_coordinates(dim_x, dim_y, output_mask)
+    return numpy.column_stack((x, y))
+
+
+def _scatter_grid_results(values, dim_x, dim_y, output_mask):
+    """Restore selected results to their raster positions."""
+    shape = (len(dim_y), len(dim_x))
+    if output_mask is None:
+        return values.reshape(shape)
+    result = numpy.full(shape, numpy.nan, dtype=values.dtype)
+    result[output_mask] = values
+    return result
 
 
 class CoarseDem:
@@ -255,10 +295,7 @@ class CoarseDem:
             land_dem = dem.rio.clip(self._extents["land"].geometry.values, drop=True)
             # get coarse DEM points on land
             mask = land_dem.notnull().values
-            grid_x, grid_y = numpy.meshgrid(land_dem.x, land_dem.y)
-
-            land_x = grid_x[mask]
-            land_y = grid_y[mask]
+            land_x, land_y = _masked_grid_coordinates(land_dem.x, land_dem.y, mask)
             land_z = land_dem.values[mask]
         else:  # If there is no DEM outside LiDAR/exclusion_extent and on land
             land_x = []
@@ -275,10 +312,9 @@ class CoarseDem:
             if self.set_foreshore:
                 foreshore_dem = foreshore_dem.where(foreshore_dem <= 0, 0)
             mask = foreshore_dem.notnull().values
-            grid_x, grid_y = numpy.meshgrid(foreshore_dem.x, foreshore_dem.y)
-
-            foreshore_x = grid_x[mask]
-            foreshore_y = grid_y[mask]
+            foreshore_x, foreshore_y = _masked_grid_coordinates(
+                foreshore_dem.x, foreshore_dem.y, mask
+            )
             foreshore_z = foreshore_dem.values[mask]
         else:  # If there is no DEM outside LiDAR/exclusion_extent and on foreshore
             foreshore_x = []
@@ -856,8 +892,8 @@ class HydrologicallyConditionedDem(DemBase):
                 transform=mask.rio.transform(),
             )
             edge_dem = edge_dem.rio.clip(edge_geometry.geometry)  # Reclip to inbounds
-        grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
         mask = edge_dem.notnull().values
+        edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
 
         edge_points = numpy.empty(
             [mask.sum().sum()],
@@ -868,8 +904,8 @@ class HydrologicallyConditionedDem(DemBase):
             ],
         )
 
-        edge_points["X"] = grid_x[mask]
-        edge_points["Y"] = grid_y[mask]
+        edge_points["X"] = edge_x
+        edge_points["Y"] = edge_y
         edge_points["Z"] = edge_dem.values[mask]
 
         return edge_points
@@ -903,6 +939,7 @@ class HydrologicallyConditionedDem(DemBase):
         # Otherwise clip to mask and extract non-nan values
         edge_dem = self._raw_dem.z.where(mask)
         mask = edge_dem.notnull().values
+        edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
 
         edge_points = numpy.empty(
             [mask.sum().sum()],
@@ -913,9 +950,8 @@ class HydrologicallyConditionedDem(DemBase):
             ],
         )
 
-        grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
-        edge_points["X"] = grid_x[mask]
-        edge_points["Y"] = grid_y[mask]
+        edge_points["X"] = edge_x
+        edge_points["Y"] = edge_y
         edge_points["Z"] = edge_dem.values[mask]
 
         return edge_points
@@ -937,6 +973,10 @@ class HydrologicallyConditionedDem(DemBase):
         The point data should have the same vertical datum and units as the DEM.
         Typically if the point data is in MSL (mean sea level), it will be close
         enough.
+
+        Temporary LAZ decoding and KD-tree construction are shared by all
+        active chunks in the stage's Dask graph. Worker processes may hold
+        separate copies; the temporary LAZ rounding is retained.
 
         Parameters
         ----------
@@ -1046,6 +1086,31 @@ class HydrologicallyConditionedDem(DemBase):
 
         # Define the region to rasterise
         region_to_rasterise = self.calculate_offshore_no_data()
+        no_values_mask = self._dem.z.isnull() & clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        no_values_mask.load()
+
+        offshore_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[offshore_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+        coast_edge_points = (
+            delayed_prepare_feature_points(
+                delayed_load_tiles_in_chunk(
+                    lidar_files=[coast_edge_file],
+                    source_crs=crs,
+                    chunk_region_to_tile=None,
+                    crs=crs,
+                )
+            )
+            if use_edge
+            else None
+        )
 
         # cycle through index chunks - and collect in a delayed array
         self.logger.info("Running over ocean chunked")
@@ -1061,7 +1126,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = no_values_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1071,31 +1137,16 @@ class HydrologicallyConditionedDem(DemBase):
                         )
                     )
                     continue
-                # Load in points
-                chunk_offshore_points = delayed_load_tiles_in_chunk(
-                    lidar_files=[offshore_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-                if use_edge:
-                    chunk_coast_edge_points = delayed_load_tiles_in_chunk(
-                        lidar_files=[coast_edge_file],
-                        source_crs=raster_options["crs"],
-                        chunk_region_to_tile=None,
-                        crs=raster_options["crs"],
-                    )
-                else:
-                    chunk_coast_edge_points = None
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk_from_nearest(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            points=chunk_offshore_points,
-                            edge_points=chunk_coast_edge_points,
+                            prepared_points=offshore_points,
+                            prepared_edge_points=coast_edge_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1107,12 +1158,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy only where no offshore data
-        no_values_mask = self._dem.z.isnull() & clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        no_values_mask.load()
         self._dem["z"] = self._dem.z.where(~no_values_mask, elevations)
         mask = ~(no_values_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -1270,15 +1315,17 @@ class HydrologicallyConditionedDem(DemBase):
         offshore_dem.lidar_source.data[:] = self.SOURCE_CLASSIFICATION["no data"]
         offshore_dem = offshore_dem.rio.clip(offshore_no_dense_data.geometry)
 
-        grid_x, grid_y = numpy.meshgrid(offshore_dem.x, offshore_dem.y)
         mask = offshore_dem.z.notnull().values
+        offshore_x, offshore_y = _masked_grid_coordinates(
+            offshore_dem.x, offshore_dem.y, mask
+        )
 
         # Set up the interpolation function
         self.logger.info("Offshore interpolation")
         flat_z_masked = self._interpolate_elevation_points(
             point_cloud=offshore_points,
-            flat_x_array=grid_x[mask],
-            flat_y_array=grid_y[mask],
+            flat_x_array=offshore_x,
+            flat_y_array=offshore_y,
             method=method,
         )
         flat_z = offshore_dem.z.values.flatten()
@@ -1362,6 +1409,10 @@ class HydrologicallyConditionedDem(DemBase):
         When ``include_edges`` is true, existing DEM samples just outside the
         polygons are added to the interpolation input to constrain the edges.
 
+        The complete temporary LAZ point cloud and its KD-tree are prepared
+        once as shared dependencies of the stage's active chunks. Separate
+        workers may hold copies. Temporary LAZ rounding is retained.
+
         Parameters
         ----------
         elevations
@@ -1407,18 +1458,17 @@ class HydrologicallyConditionedDem(DemBase):
 
         if include_edges:
             # Get edge points - from DEM
-            edge_roi = region_to_rasterise.dissolve().buffer(
-                self.catchment_geometry.resolution
-            )
+            dissolved_region = region_to_rasterise.dissolve()
+            edge_roi = dissolved_region.buffer(self.catchment_geometry.resolution)
             edge_dem = self._dem.rio.clip_box(*tuple(edge_roi.total_bounds))
             edge_dem = edge_dem.rio.clip(edge_roi)
             edge_dem = edge_dem.rio.clip(
-                region_to_rasterise.dissolve().geometry,
+                dissolved_region.geometry,
                 invert=True,
             )
             # Define the edge points
-            grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
             mask = edge_dem.z.notnull().values
+            edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
             # Define edge points and heights
             edge_points = numpy.empty(
                 [mask.sum().sum()],
@@ -1428,8 +1478,8 @@ class HydrologicallyConditionedDem(DemBase):
                     ("Z", geometry.RASTER_TYPE),
                 ],
             )
-            edge_points["X"] = grid_x[mask]
-            edge_points["Y"] = grid_y[mask]
+            edge_points["X"] = edge_x
+            edge_points["Y"] = edge_y
             edge_points["Z"] = edge_dem.z.values[mask]
 
             # Combine the estimated and edge points
@@ -1460,6 +1510,20 @@ class HydrologicallyConditionedDem(DemBase):
 
         self.logger.info(f"Preparing {[len(chunked_dim_x), len(chunked_dim_y)]} chunks")
 
+        region_mask = clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        region_mask.load()
+
+        river_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[lidar_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(f"Running over {label} chunked")
         delayed_chunked_matrix = []
@@ -1474,7 +1538,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = region_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1485,22 +1550,15 @@ class HydrologicallyConditionedDem(DemBase):
                     )
                     continue
 
-                # Load in points
-                river_points = delayed_load_tiles_in_chunk(
-                    lidar_files=[lidar_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            tile_points=river_points,
+                            prepared_points=river_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1512,12 +1570,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy everyhere within the region to rasterise
-        region_mask = clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        region_mask.load()
         self._dem["z"] = self._dem.z.where(~region_mask, elevations)
         mask = ~(region_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -1543,6 +1595,11 @@ class HydrologicallyConditionedDem(DemBase):
         The requested number of nearest points is selected separately from the
         supplied elevations and, when enabled, from edge samples in the current
         DEM. The current DEM is updated in place. All CRS should be the same.
+
+        Complete feature and edge point clouds are decoded from temporary LAZ
+        files and indexed once as shared dependencies of the stage's active
+        chunks. Separate workers may hold copies. Temporary LAZ rounding and
+        global nearest-neighbour searches are retained.
 
         Parameters
         ----------
@@ -1598,9 +1655,8 @@ class HydrologicallyConditionedDem(DemBase):
 
         # Tempoarily save the adjacent points from the DEM - ensure no NaN through NN interpolation
         if include_edges:
-            edge_roi = region_to_rasterise.dissolve().buffer(
-                self.catchment_geometry.resolution
-            )
+            dissolved_region = region_to_rasterise.dissolve()
+            edge_roi = dissolved_region.buffer(self.catchment_geometry.resolution)
             edge_dem = self._dem.rio.clip_box(*tuple(edge_roi.total_bounds))
             # edge_dem = edge_dem.rio.clip(edge_roi)
             self._write_netcdf_conventions_in_place(
@@ -1612,7 +1668,7 @@ class HydrologicallyConditionedDem(DemBase):
                 drop=True,
             )
             edge_dem = edge_dem.rio.clip(
-                region_to_rasterise.dissolve().geometry,
+                dissolved_region.geometry,
                 invert=True,
                 drop=True,
             )
@@ -1708,6 +1764,32 @@ class HydrologicallyConditionedDem(DemBase):
 
         self.logger.info(f"Preparing {[len(chunked_dim_x), len(chunked_dim_y)]} chunks")
 
+        polygon_mask = clip_mask(
+            self._dem.z, region_to_rasterise.geometry, self.chunk_size
+        )
+        polygon_mask.load()
+
+        prepared_points = delayed_prepare_feature_points(
+            delayed_load_tiles_in_chunk(
+                lidar_files=[points_file],
+                source_crs=crs,
+                chunk_region_to_tile=None,
+                crs=crs,
+            )
+        )
+        prepared_edge_points = (
+            delayed_prepare_feature_points(
+                delayed_load_tiles_in_chunk(
+                    lidar_files=[edge_file],
+                    source_crs=crs,
+                    chunk_region_to_tile=None,
+                    crs=crs,
+                )
+            )
+            if include_edges
+            else None
+        )
+
         # cycle through index chunks - and collect in a delayed array
         self.logger.info(
             "Running over points chunked - nearest of points & edge points"
@@ -1724,7 +1806,8 @@ class HydrologicallyConditionedDem(DemBase):
                     dim_y=dim_y,
                     radius=0,
                 )
-                if chunk_region_to_tile.area.sum() == 0:
+                output_mask = polygon_mask.sel(x=dim_x, y=dim_y).values
+                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1735,32 +1818,16 @@ class HydrologicallyConditionedDem(DemBase):
                     )
                     continue
 
-                # Load in points
-                points = delayed_load_tiles_in_chunk(
-                    lidar_files=[points_file],
-                    source_crs=raster_options["crs"],
-                    chunk_region_to_tile=None,
-                    crs=raster_options["crs"],
-                )
-                if include_edges:
-                    edge_points = delayed_load_tiles_in_chunk(
-                        lidar_files=[edge_file],
-                        source_crs=raster_options["crs"],
-                        chunk_region_to_tile=None,
-                        crs=raster_options["crs"],
-                    )
-                else:
-                    edge_points = None
-
                 # Rasterise tiles
                 delayed_chunked_x.append(
                     dask.array.from_delayed(
-                        delayed_elevation_over_chunk_from_nearest(
+                        delayed_feature_elevation_over_chunk(
                             dim_x=dim_x,
                             dim_y=dim_y,
-                            points=points,
-                            edge_points=edge_points,
+                            prepared_points=prepared_points,
+                            prepared_edge_points=prepared_edge_points,
                             options=raster_options,
+                            output_mask=output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -1772,12 +1839,6 @@ class HydrologicallyConditionedDem(DemBase):
         elevations = dask.array.block(delayed_chunked_matrix)
 
         # Update DEM layers - copy everyhere within the region to rasterise
-        polygon_mask = clip_mask(
-            self._dem.z,
-            region_to_rasterise.geometry,
-            self.chunk_size,
-        )
-        polygon_mask.load()
         self._dem["z"] = self._dem.z.where(~polygon_mask, elevations)
         mask = ~(polygon_mask & self._dem.z.notnull())
         self._dem["data_source"] = self._dem.data_source.where(
@@ -2260,7 +2321,8 @@ class RawDem(LidarBase):
             self._dem.z, region_to_rasterise.geometry, chunk_size=self.chunk_size
         )
         no_values_mask = self._dem.z.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -2303,10 +2365,8 @@ class RawDem(LidarBase):
                 )
 
                 # Return empty if no files
-                if (
-                    len(chunk_lidar_files) == 0
-                    or not no_values_mask.sel(x=dim_x, y=dim_y).any()
-                ):
+                chunk_output_mask = output_mask.sel(x=dim_x, y=dim_y).values
+                if len(chunk_lidar_files) == 0 or not chunk_output_mask.any():
                     self.logger.debug(
                         "\t\tReturning empty tile as no LiDAR or out of ROI"
                     )
@@ -2334,6 +2394,7 @@ class RawDem(LidarBase):
                             dim_y=dim_y,
                             tile_points=chunk_points,
                             options=raster_options,
+                            output_mask=chunk_output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=raster_options["raster_type"],
@@ -2343,11 +2404,11 @@ class RawDem(LidarBase):
 
         # Combine chunks into a dataset
         elevation = dask.array.block(delayed_chunked_matrix)
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["z"] = self._dem.z.where(mask, elevation)
 
         dataset_mapping = self.metadata["instructions"]["dataset_mapping"]["lidar"]
-        mask = ~(no_values_mask & roi_mask & self._dem.z.notnull())
+        mask = ~(output_mask & self._dem.z.notnull())
         self._dem["lidar_source"] = self._dem.lidar_source.where(
             mask, dataset_mapping[lidar_name]
         )
@@ -2387,7 +2448,8 @@ class RawDem(LidarBase):
             return False
         roi_mask = clip_mask(self._dem.z, region_to_rasterise.geometry, chunk_size=None)
         no_values_mask = self._dem.z.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -2410,15 +2472,16 @@ class RawDem(LidarBase):
             dim_y=self._dem.y,
             tile_points=tile_points,
             options=options,
+            output_mask=output_mask.values,
         )
         elevation = raster_values.reshape((len(self._dem.y), len(self._dem.x)))
 
         # Add data to existing DEM
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["z"] = self._dem.z.where(mask, elevation)
 
         dataset_mapping = self.metadata["instructions"]["dataset_mapping"]["lidar"]
-        mask = ~(no_values_mask & roi_mask & self._dem.z.notnull())
+        mask = ~(output_mask & self._dem.z.notnull())
         self._dem["lidar_source"] = self._dem.lidar_source.where(
             mask, dataset_mapping[lidar_name]
         )
@@ -2435,6 +2498,7 @@ class RawDem(LidarBase):
         dim_y: numpy.ndarray,
         tile_points: numpy.ndarray,
         options: dict,
+        output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give elevation. Does not require a tile
         index file."""
@@ -2453,11 +2517,7 @@ class RawDem(LidarBase):
                 "ignored."
             )
             return
-        # Get the grided locations overwhich to perform IDW
-        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-        xy_out = numpy.concatenate(
-            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-        ).transpose()
+        xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
 
         # Perform the specified rasterisation over the grid locations
         z_flat = elevation_from_points(
@@ -2465,7 +2525,7 @@ class RawDem(LidarBase):
             xy_out=xy_out,
             options=options,
         )
-        grid_z = z_flat.reshape(grid_x.shape)
+        grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
         return grid_z
 
@@ -2789,11 +2849,10 @@ class PatchDem(LidarBase):
         else:
             roi = self.catchment_geometry.catchment
         try:  # Use try catch as otherwise crash if patch does not overlap roi
-            patch = patch.rio.clip_box(
-                *tuple(roi.buffer(patch_resolution).total_bounds)
-            )
+            buffered_roi = roi.buffer(patch_resolution)
+            patch = patch.rio.clip_box(*tuple(buffered_roi.total_bounds))
             patch = patch.where(
-                clip_mask(patch, roi.buffer(patch_resolution).geometry, self.chunk_size)
+                clip_mask(patch, buffered_roi.geometry, self.chunk_size)
             )
         except (  # If exception skip and proceed to the next patch
             rioxarray.exceptions.NoDataInBounds,
@@ -3283,7 +3342,8 @@ class RoughnessDem(LidarBase):
             self._dem.z, region_to_rasterise.geometry, chunk_size=self.chunk_size
         )
         no_values_mask = self._dem.zo.isnull()
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {dataset_name}"
             )
@@ -3323,10 +3383,8 @@ class RoughnessDem(LidarBase):
                 )
 
                 # Return empty if no files
-                if (
-                    len(chunk_lidar_files) == 0
-                    or not no_values_mask.sel(x=dim_x, y=dim_y).any()
-                ):
+                chunk_output_mask = output_mask.sel(x=dim_x, y=dim_y).values
+                if len(chunk_lidar_files) == 0 or not chunk_output_mask.any():
                     self.logger.debug(
                         "\t\tReturning empty tile as no LiDAR or out of ROI"
                     )
@@ -3357,6 +3415,7 @@ class RoughnessDem(LidarBase):
                             tile_points=chunk_points,
                             xy_ground=xy_ground,
                             options=raster_options,
+                            output_mask=chunk_output_mask,
                         ),
                         shape=(len(dim_y), len(dim_x)),
                         dtype=geometry.RASTER_TYPE,
@@ -3365,7 +3424,7 @@ class RoughnessDem(LidarBase):
             delayed_chunked_matrix.append(delayed_chunked_x)
         # Combine chunks and add to dataset
         roughness = dask.array.block(delayed_chunked_matrix)
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["zo"] = self._dem.zo.where(mask, roughness)
         self._write_netcdf_conventions_in_place(self._dem, self.catchment_geometry.crs)
         return True
@@ -3398,7 +3457,8 @@ class RoughnessDem(LidarBase):
                 f"No area to the region to rasterise, so do not try add {lidar_name}"
             )
             return False
-        if not (no_values_mask & roi_mask).any():
+        output_mask = (no_values_mask & roi_mask).load()
+        if not output_mask.any():
             self.logger.info(
                 f"No missing values within the region to rasterise, so skip {lidar_name}"
             )
@@ -3422,13 +3482,14 @@ class RoughnessDem(LidarBase):
             tile_points=tile_array,
             xy_ground=self._dem.z.data.flatten(),
             options=options,
+            output_mask=output_mask.values,
         )
         roughness = raster_values.reshape(
             (len(self._dem.y.data), len(self._dem.x.data))
         )
 
         # Add to dataset
-        mask = ~(no_values_mask & roi_mask)
+        mask = ~output_mask
         self._dem["zo"] = self._dem.zo.where(mask, roughness)
         self._write_netcdf_conventions_in_place(self._dem, self.catchment_geometry.crs)
         return True
@@ -3440,6 +3501,7 @@ class RoughnessDem(LidarBase):
         xy_ground: numpy.ndarray,
         tile_points: numpy.ndarray,
         options: dict,
+        output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give roughness. Does not require a tile
         index file."""
@@ -3458,11 +3520,9 @@ class RoughnessDem(LidarBase):
                 " ignored."
             )
             return
-        # Get the locations overwhich to estimate roughness
-        grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-        xy_out = numpy.concatenate(
-            [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-        ).transpose()
+        xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+        if output_mask is not None:
+            xy_ground = xy_ground[output_mask.flatten()]
 
         # Perform roughness estimation within the extents of the tile
         z_flat = roughness_from_points(
@@ -3471,7 +3531,7 @@ class RoughnessDem(LidarBase):
             xy_ground=xy_ground,
             options=options,
         )
-        grid_z = z_flat.reshape(grid_x.shape)
+        grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
         return grid_z
 
@@ -3607,6 +3667,12 @@ def read_file_with_pdal(
     return pdal_pipeline
 
 
+def _validate_query_shape(xy_out):
+    """Require one pair of coordinates per query."""
+    if numpy.shape(xy_out) != (len(xy_out), 2):
+        raise ValueError("xy_out must have shape (n, 2)")
+
+
 def roughness_from_points(
     point_cloud: numpy.ndarray,
     xy_out: numpy.ndarray,
@@ -3642,39 +3708,59 @@ def roughness_from_points(
     -------
     numpy.ndarray
         Roughness estimates with one value per query. Queries with no nearby
-        points are set to NaN.
+        points are set to NaN. An empty query returns an empty array of
+        ``options["raster_type"]``.
+
+    Raises
+    ------
+    ValueError
+        If ``xy_out`` does not have shape ``(n, 2)`` or ``xy_ground`` has a
+        different length.
 
     Notes
     -----
     X/Y coordinates and ``options["radius"]`` must use the same planar
     coordinate units. Z and ground values must use the same vertical units.
     Non-finite point values are not filtered and may propagate to the result.
+    Neighbours are queried in batches of up to 10,000 locations to limit
+    temporary memory use. For an empty query, the tree is not built and
+    ``radius`` and ``eps`` are not validated.
     """
 
-    assert len(xy_out) == len(xy_ground), (
-        f"xy_out and xy_ground arrays differ in length: {len(xy_out)} vs "
-        "{len(xy_ground)}"
-    )
+    _validate_query_shape(xy_out)
+    if len(xy_out) != len(xy_ground):
+        raise ValueError(
+            f"xy_out and xy_ground arrays differ in length: {len(xy_out)} vs "
+            f"{len(xy_ground)}"
+        )
+    if len(xy_out) == 0:
+        return numpy.empty(0, dtype=options["raster_type"])
 
+    radius = options["radius"]
     xy_in = numpy.empty((len(point_cloud), 2))
     xy_in[:, 0] = point_cloud["X"]
     xy_in[:, 1] = point_cloud["Y"]
 
     tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
-    tree_index_list = tree.query_ball_point(xy_out, r=options["radius"], eps=eps)
     z_out = numpy.zeros(len(xy_out), dtype=options["raster_type"])
 
-    for i, (near_indicies, ground) in enumerate(zip(tree_index_list, xy_ground)):
-        if len(near_indicies) == 0:  # Set NaN if no values in search region
-            z_out[i] = numpy.nan
-        else:
-            height = numpy.mean(point_cloud["Z"][near_indicies]) - ground
-            std = numpy.std(point_cloud["Z"][near_indicies])
-            parameters = options["parameters"]
+    for start in range(0, len(xy_out), NEIGHBOUR_QUERY_BATCH_SIZE):
+        stop = start + NEIGHBOUR_QUERY_BATCH_SIZE
+        tree_index_list = tree.query_ball_point(xy_out[start:stop], r=radius, eps=eps)
+        for i, (near_indicies, ground) in enumerate(
+            zip(tree_index_list, xy_ground[start:stop]), start=start
+        ):
+            if len(near_indicies) == 0:  # Set NaN if no values in search region
+                z_out[i] = numpy.nan
+            else:
+                height = numpy.mean(point_cloud["Z"][near_indicies]) - ground
+                std = numpy.std(point_cloud["Z"][near_indicies])
+                parameters = options["parameters"]
 
-            # if building/plantation - set value based on classification
-            # Empirical relationship between mean and standard deviation above ground.
-            z_out[i] = max(std * parameters["std"], height * parameters["mean"])
+                # if building/plantation - set value based on classification
+                # Empirical relationship between mean and standard deviation above ground.
+                z_out[i] = max(std * parameters["std"], height * parameters["mean"])
+        del tree_index_list
     return z_out
 
 
@@ -3684,6 +3770,7 @@ def elevation_from_points(
     options: dict,
     eps: float = 0,
     leaf_size: int = 10,
+    tree: scipy.spatial.KDTree | None = None,
 ) -> numpy.ndarray:
     """Estimate elevations from all points within a search radius.
 
@@ -3699,41 +3786,61 @@ def elevation_from_points(
     eps
         Approximation tolerance passed to the KD-tree radius query.
     leaf_size
-        KD-tree leaf size; affects query performance, not results.
+        KD-tree leaf size when building a tree; affects query performance, not results.
+    tree
+        Optional reusable KD-tree built from the same point coordinates in the
+        same order as ``point_cloud``. Neither input may be modified during reuse.
 
     Returns
     -------
     numpy.ndarray
         One interpolated elevation per query. A query with no points in its
-        radius returns NaN.
+        radius returns NaN. An empty query returns an empty array of
+        ``options["raster_type"]``.
+
+    Raises
+    ------
+    ValueError
+        If ``xy_out`` does not have shape ``(n, 2)``.
 
     Notes
     -----
     X/Y coordinates and ``options["radius"]`` must use the same planar
     coordinate units. Z values are returned in their input vertical units.
     Non-finite point values are not filtered and may propagate.
+    Neighbours are queried in batches of up to 10,000 locations to limit
+    temporary memory use. For an empty query, the tree is not built and
+    ``radius`` and ``eps`` are not validated.
     """
 
-    xy_in = numpy.empty((len(point_cloud), 2))
-    xy_in[:, 0] = point_cloud["X"]
-    xy_in[:, 1] = point_cloud["Y"]
+    _validate_query_shape(xy_out)
+    if len(xy_out) == 0:
+        return numpy.empty(0, dtype=options["raster_type"])
 
-    tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
-    tree_index_list = tree.query_ball_point(
-        xy_out, r=options["radius"], eps=eps
-    )  # , eps=0.2)
+    radius = options["radius"]
+    if tree is None:
+        xy_in = numpy.empty((len(point_cloud), 2))
+        xy_in[:, 0] = point_cloud["X"]
+        xy_in[:, 1] = point_cloud["Y"]
+        tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
     z_out = numpy.zeros(len(xy_out), dtype=options["raster_type"])
 
-    for i, (near_indices, point) in enumerate(zip(tree_index_list, xy_out)):
-        near_points = tree.data[near_indices]
-        near_z = point_cloud["Z"][near_indices]
+    for start in range(0, len(xy_out), NEIGHBOUR_QUERY_BATCH_SIZE):
+        stop = start + NEIGHBOUR_QUERY_BATCH_SIZE
+        tree_index_list = tree.query_ball_point(xy_out[start:stop], r=radius, eps=eps)
+        for i, (near_indices, point) in enumerate(
+            zip(tree_index_list, xy_out[start:stop]), start=start
+        ):
+            near_points = tree.data[near_indices]
+            near_z = point_cloud["Z"][near_indices]
 
-        z_out[i] = point_elevation(
-            near_z=near_z,
-            near_points=near_points,
-            point=point,
-            options=options,
-        )
+            z_out[i] = point_elevation(
+                near_z=near_z,
+                near_points=near_points,
+                point=point,
+                options=options,
+            )
+        del tree_index_list
     return z_out
 
 
@@ -3744,6 +3851,8 @@ def elevation_from_nearest_points(
     options: dict,
     eps: float = 0,
     leaf_size: int = 10,
+    tree: scipy.spatial.KDTree | None = None,
+    edge_tree: scipy.spatial.KDTree | None = None,
 ) -> numpy.ndarray:
     """Estimate elevations from the nearest points, optionally including edge points.
 
@@ -3762,7 +3871,11 @@ def elevation_from_nearest_points(
     eps
         Approximation tolerance passed to each KD-tree query.
     leaf_size
-        KD-tree leaf size; affects query performance, not results.
+        KD-tree leaf size when building trees; affects query performance, not results.
+    tree, edge_tree
+        Optional reusable KD-trees built from their corresponding point clouds,
+        with identical coordinates and point ordering. The inputs must not be
+        modified during reuse.
 
     Returns
     -------
@@ -3781,9 +3894,6 @@ def elevation_from_nearest_points(
     when edge points are available. Non-finite point values are not filtered.
     """
 
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
-
     if len(point_cloud) == 0 and (options["use_edge"] and len(edge_point_cloud) == 0):
         logger.warning("No points provided. Returning NaN array.")
         z_out = numpy.ones(len(xy_out), dtype=options["raster_type"]) * numpy.nan
@@ -3797,17 +3907,19 @@ def elevation_from_nearest_points(
         )
         z_out = numpy.ones(len(xy_out), dtype=options["raster_type"]) * numpy.nan
         return z_out
-    xy_in = numpy.empty((len(point_cloud), 2))
-    xy_in[:, 0] = point_cloud["X"]
-    xy_in[:, 1] = point_cloud["Y"]
-    tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
+    if tree is None:
+        xy_in = numpy.empty((len(point_cloud), 2))
+        xy_in[:, 0] = point_cloud["X"]
+        xy_in[:, 1] = point_cloud["Y"]
+        tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
     tree_distance_list, tree_index_list = tree.query(xy_out, k=k, eps=eps)
 
     if options["use_edge"]:
-        xy_in = numpy.empty((len(edge_point_cloud), 2))
-        xy_in[:, 0] = edge_point_cloud["X"]
-        xy_in[:, 1] = edge_point_cloud["Y"]
-        edge_tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)  # build the tree
+        if edge_tree is None:
+            xy_in = numpy.empty((len(edge_point_cloud), 2))
+            xy_in[:, 0] = edge_point_cloud["X"]
+            xy_in[:, 1] = edge_point_cloud["Y"]
+            edge_tree = scipy.spatial.KDTree(xy_in, leafsize=leaf_size)
         edge_tree_distance_list, edge_tree_index_list = edge_tree.query(
             xy_out, k=k, eps=eps
         )
@@ -3875,9 +3987,6 @@ def point_elevation(
     ROSE TO DEFINE: Confirm handling of non-finite Z values, and whether
     ``count`` is a supported method.
     """
-
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
 
     if len(near_z) == 0:  # Set NaN if no values in search region
         z_out = numpy.nan
@@ -4015,8 +4124,6 @@ def calculate_interpolate_griddata(
     TO DEFINE: Confirm behavior for non-finite coordinates/values and
     whether the two-point fallback should handle a query exactly on a sample.
     """
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
     if len(near_z) >= 3:  # There are enough points for a linear interpolation
         try:
             value = scipy.interpolate.griddata(
@@ -4084,8 +4191,6 @@ def calculate_rbf(
     Coordinates must use consistent planar units. Non-finite input values are
     not filtered.
     """
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
     if len(near_z) >= 3:
         if len(near_z) < RBF_CACHE_SIZE:
             logging.warning(
@@ -4203,8 +4308,6 @@ def load_tiles_in_chunk(
         read.
     """
 
-    logger = logging.getLogger(__name__)
-    logger.setLevel(logging.DEBUG)
     logger.debug(f"Reading all {len(lidar_files)} files in chunk.")
 
     # Initialise LiDAR points
@@ -4232,12 +4335,98 @@ def load_tiles_in_chunk(
     return lidar_points
 
 
+@dataclass(frozen=True)
+class _PreparedFeaturePoints:
+    points: numpy.ndarray
+    tree: scipy.spatial.KDTree | None
+
+
+@sizeof.register(_PreparedFeaturePoints)
+def _sizeof_prepared_feature_points(prepared: _PreparedFeaturePoints) -> int:
+    """Include retained arrays in Dask's estimate, excluding native tree nodes."""
+    size = object.__sizeof__(prepared) + sizeof(prepared.points)
+    if prepared.tree is not None:
+        size += sizeof(prepared.tree)
+        size += sum(
+            sizeof(array)
+            for array in (
+                prepared.tree.data,
+                prepared.tree.indices,
+                prepared.tree.mins,
+                prepared.tree.maxes,
+            )
+        )
+    return size
+
+
+def _prepare_feature_points(points: numpy.ndarray) -> _PreparedFeaturePoints:
+    """Build one tree from decoded feature points without changing their order."""
+    if len(points) == 0:
+        return _PreparedFeaturePoints(points, None)
+    xy = numpy.empty((len(points), 2))
+    xy[:, 0] = points["X"]
+    xy[:, 1] = points["Y"]
+    return _PreparedFeaturePoints(points, scipy.spatial.KDTree(xy, leafsize=10))
+
+
+def _feature_elevation_over_chunk(
+    dim_x: numpy.ndarray,
+    dim_y: numpy.ndarray,
+    prepared_points: _PreparedFeaturePoints,
+    options: dict,
+    output_mask: numpy.ndarray | None = None,
+    prepared_edge_points: _PreparedFeaturePoints | None = None,
+) -> numpy.ndarray:
+    """Query shared feature trees, retaining the existing radius/nearest semantics.
+
+    The point clouds have already passed through the temporary LAZ round-trip.
+    These shared Dask dependencies are scoped to this feature-stage graph, not a
+    persistent worker cache. Workers may receive separate copies of the inputs.
+    """
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
+    points = prepared_points.points
+    if "k_nearest_neighbours" in options:
+        if options["use_edge"] and prepared_edge_points is None:
+            raise ValueError("Edge points are required when use_edge is true")
+        edge_points = (
+            prepared_edge_points.points if prepared_edge_points is not None else None
+        )
+        if len(points) == 0 and (edge_points is None or len(edge_points) == 0):
+            logger.debug("The latest feature chunk has no data and is being ignored.")
+            return grid_z
+        z_flat = elevation_from_nearest_points(
+            point_cloud=points,
+            edge_point_cloud=edge_points,
+            xy_out=xy_out,
+            options=options,
+            tree=prepared_points.tree,
+            edge_tree=(
+                prepared_edge_points.tree if prepared_edge_points is not None else None
+            ),
+        )
+    else:
+        if len(points) == 0:
+            logger.debug("The latest feature chunk has no data and is being ignored.")
+            return grid_z
+        z_flat = elevation_from_points(
+            point_cloud=points,
+            xy_out=xy_out,
+            options=options,
+            tree=prepared_points.tree,
+        )
+    return _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
+
+
 def roughness_over_chunk(
     dim_x: numpy.ndarray,
     dim_y: numpy.ndarray,
     tile_points: numpy.ndarray,
     xy_ground: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Calculate a roughness raster for one chunk of LiDAR points.
 
@@ -4256,6 +4445,9 @@ def roughness_over_chunk(
         Roughness options, including ``lidar_classifications_to_keep``,
         optional ``elevation_range``, and the options required by
         :func:`roughness_from_points`.
+    output_mask
+        Optional boolean grid selecting cells to calculate. Unselected cells
+        are returned as NaN. The complete point cloud remains available.
 
     Returns
     -------
@@ -4269,17 +4461,13 @@ def roughness_over_chunk(
     output roughness uses the input elevation units.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(tile_points) == 0:
-        logger = logging.getLogger(__name__)
-        logger.setLevel(logging.DEBUG)
         logger.debug("The latest chunk has no data and is being ignored.")
         return grid_z
     # keep only the specified classifications (should be ground cover)
@@ -4296,6 +4484,8 @@ def roughness_over_chunk(
     # Check again - if no points return an array of NaN
     if len(tile_points) == 0:
         return grid_z
+    if output_mask is not None:
+        xy_ground = xy_ground[output_mask.flatten()]
     # Perform the point cloud roughness estimation method over chunk
     z_flat = roughness_from_points(
         point_cloud=tile_points,
@@ -4303,7 +4493,7 @@ def roughness_over_chunk(
         xy_ground=xy_ground,
         options=options,
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
@@ -4313,6 +4503,7 @@ def elevation_over_chunk(
     dim_y: numpy.ndarray,
     tile_points: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Interpolate LiDAR elevations onto one chunk's raster grid.
 
@@ -4327,6 +4518,9 @@ def elevation_over_chunk(
     options
         Interpolation options, including ``radius`` and ``raster_type``;
         optional classification and elevation-range filters are also applied.
+    output_mask
+        Optional boolean grid selecting cells to interpolate. Unselected cells
+        are returned as NaN. The complete point cloud remains available.
 
     Returns
     -------
@@ -4341,17 +4535,13 @@ def elevation_over_chunk(
     explicitly filtered.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(tile_points) == 0:
-        logger = logging.getLogger(__name__)
-        logger.setLevel(logging.DEBUG)
         logger.debug(" The latest chunk has no data and is being ignored.")
         return grid_z
     # keep only the specified classifications (should be ground / water)
@@ -4377,7 +4567,7 @@ def elevation_over_chunk(
     z_flat = elevation_from_points(
         point_cloud=tile_points, xy_out=xy_out, options=options
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
@@ -4388,6 +4578,7 @@ def elevation_over_chunk_from_nearest(
     points: numpy.ndarray,
     edge_points: numpy.ndarray,
     options: dict,
+    output_mask: numpy.ndarray | None = None,
 ) -> numpy.ndarray:
     """Interpolate nearest-point elevations onto one chunk's raster grid.
 
@@ -4404,6 +4595,9 @@ def elevation_over_chunk_from_nearest(
     options
         Nearest-point interpolation options, including
         ``k_nearest_neighbours``, ``use_edge``, and ``raster_type``.
+    output_mask
+        Optional boolean grid selecting cells to interpolate. Unselected cells
+        are returned as NaN. Both complete point sets remain available.
 
     Returns
     -------
@@ -4419,17 +4613,13 @@ def elevation_over_chunk_from_nearest(
     samples; ``None`` is not supported when ``points`` is also empty.
     """
 
-    # Get the indicies overwhich to perform IDW
-    grid_x, grid_y = numpy.meshgrid(dim_x, dim_y)
-    xy_out = numpy.concatenate(
-        [[grid_x.flatten()], [grid_y.flatten()]], axis=0
-    ).transpose()
-    grid_z = numpy.ones(grid_x.shape) * numpy.nan
+    xy_out = _grid_query_coordinates(dim_x, dim_y, output_mask)
+    grid_z = numpy.full((len(dim_y), len(dim_x)), numpy.nan)
+    if len(xy_out) == 0:
+        return grid_z
 
     # If no points return an array of NaN
     if len(points) == 0 and len(edge_points) == 0:
-        logger = logging.getLogger(__name__)
-        logger.setLevel(logging.DEBUG)
         logger.debug(" The latest chunk has no data and is being ignored.")
         return grid_z
 
@@ -4438,7 +4628,7 @@ def elevation_over_chunk_from_nearest(
     z_flat = elevation_from_nearest_points(
         point_cloud=points, edge_point_cloud=edge_points, xy_out=xy_out, options=options
     )
-    grid_z = z_flat.reshape(grid_x.shape)
+    grid_z = _scatter_grid_results(z_flat, dim_x, dim_y, output_mask)
 
     return grid_z
 
@@ -4456,3 +4646,6 @@ delayed_elevation_over_chunk_from_nearest = dask.delayed(
 
 """ Wrap the `load_tiles_in_chunk` routine in dask.delayed """
 delayed_load_tiles_in_chunk = dask.delayed(load_tiles_in_chunk)
+
+delayed_prepare_feature_points = dask.delayed(_prepare_feature_points)
+delayed_feature_elevation_over_chunk = dask.delayed(_feature_elevation_over_chunk)

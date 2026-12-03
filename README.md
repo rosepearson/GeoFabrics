@@ -1,6 +1,6 @@
 # GeoFabrics
 
-![Linux](https://github.com/rosepearson/GeoFabrics/actions/workflows/linux-test.yml/badge.svg?branch=main)
+![Tests](https://github.com/rosepearson/GeoFabrics/actions/workflows/tests.yml/badge.svg?branch=main)
 
 The `geofabrics` package includes routines and classes for combining point (i.e. LiDAR), vector (i.e. catchment of interest, infrastructure), and raster (i.e. reference DEM) to generate a hydrologically conditioned raster.
 
@@ -19,6 +19,9 @@ short increasing delays. Persistent failures are reported with their underlying 
 ## Documentation
 ### Wiki
 For detailed instructions on installation, usage, and testing please check out the repo [wiki](https://github.com/rosepearson/GeoFabrics/wiki).
+
+Run the standalone unit and test-infrastructure checks with
+`python -m pytest tests/unit_tests`. Run `pytest` for the full suite.
 
 Install the `dev` extras to enable integration-test retries with
 `pytest-rerunfailures`. Integration tests are rerun once, after a 10-second delay,
