@@ -4,6 +4,7 @@ on: push
 
 jobs:
   build:
+    name: ${{ matrix.os }} / ${{ matrix.suite }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -12,6 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ["ubuntu-latest", "windows-latest"]
+        suite: ["unit", "integration", "live-osm"]
 
     steps:
 
@@ -98,6 +100,14 @@ jobs:
       run: flake8 . --ignore=E203,W503,E712 --max-line-length=127 --exit-zero
 
 
-    - name: Run tests with pytest
-      run: |
-        pytest
+    - name: Run unit tests
+      if: matrix.suite == 'unit'
+      run: pytest tests/unit_tests
+
+    - name: Run integration tests without live OSM
+      if: matrix.suite == 'integration'
+      run: pytest --ignore=tests/unit_tests -m "not live_osm"
+
+    - name: Run live OSM integration tests
+      if: matrix.suite == 'live-osm'
+      run: pytest --ignore=tests/unit_tests -m "live_osm"

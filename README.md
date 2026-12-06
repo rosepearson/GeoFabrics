@@ -22,6 +22,13 @@ For detailed instructions on installation, usage, and testing please check out t
 
 Run the standalone unit and test-infrastructure checks with
 `python -m pytest tests/unit_tests`. Run `pytest` for the full suite.
+CI also runs integration tests in separate groups:
+
+- `pytest --ignore=tests/unit_tests -m "not live_osm"` for integration tests without live OSM.
+- `pytest --ignore=tests/unit_tests -m "live_osm"` for integration tests that may query live OSM.
+
+The other integration tests can still depend on external services. Live OSM
+failures remain visible failures of the workflow.
 
 Install the `dev` extras to enable integration-test retries with
 `pytest-rerunfailures`. Integration tests are rerun once, after a 10-second delay,
