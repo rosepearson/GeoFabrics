@@ -31,10 +31,11 @@ The other integration tests can still depend on external services. Live OSM
 failures remain visible failures of the workflow.
 
 Install the `dev` extras to enable integration-test retries with
-`pytest-rerunfailures`. Integration tests are rerun once, after a 10-second delay,
-only when transient OSM downloads exhaust the processor's three attempts.
-Assertion failures and unrelated errors are not rerun, and production retries
-are unchanged.
+`pytest-rerunfailures`. Non-live integration tests are rerun once, after a
+10-second delay, only when transient OSM downloads exhaust the processor's
+attempts. Live-OSM tests make one additional test-only request attempt, then
+can rerun twice with 120 seconds between reruns. Assertion failures and
+unrelated errors are not rerun, and production retries are unchanged.
 
 ### API documentation
 For auto-generated API documentation, checkout the repo [pages](https://rosepearson.github.io/GeoFabrics).

@@ -14,9 +14,63 @@ from collections import defaultdict
 
 import pytest
 
+from geofabrics import processor
 from tests import base_test
 
 _reports_key = pytest.StashKey()
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.get_closest_marker("live_osm"):
+            flaky = item.get_closest_marker("flaky")
+            if flaky is not None:
+                options = {**flaky.kwargs, "reruns": 2, "reruns_delay": 120}
+                item.add_marker(pytest.mark.flaky(**options), append=False)
+
+
+def _query_overpass_with_extra_attempt(original_query, query, logger, date=None):
+    try:
+        return original_query(query, logger, date=date)
+    except ConnectionError as error:
+        if str(error) != "Did not successfully download the OSM data in 3 attempts.":
+            raise
+        logger.warning(
+            "Live OSM test: retrying the exhausted request once more in 10 seconds.",
+            exc_info=True,
+        )
+        processor.time.sleep(10)
+
+    try:
+        overpass = processor.OSMPythonTools.overpass.Overpass()
+        kwargs = {"timeout": 60}
+        if date is not None:
+            kwargs["date"] = date
+        return overpass.query(query, **kwargs)
+    except Exception as error:
+        if not processor._is_retryable_overpass_error(error):
+            raise
+        raise ConnectionError(
+            "Did not successfully download the OSM data in 4 attempts."
+        ) from error
+
+
+@pytest.fixture(scope="class", autouse=True)
+def _extra_live_osm_attempt(request):
+    if not request.node.get_closest_marker("live_osm"):
+        yield
+        return
+
+    original_query = processor._query_overpass
+    with pytest.MonkeyPatch.context() as monkeypatch:
+
+        def query_with_extra_attempt(query, logger, date=None):
+            return _query_overpass_with_extra_attempt(
+                original_query, query, logger, date
+            )
+
+        monkeypatch.setattr(processor, "_query_overpass", query_with_extra_attempt)
+        yield
 
 
 @pytest.hookimpl(hookwrapper=True)
