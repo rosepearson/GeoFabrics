@@ -4192,11 +4192,6 @@ def calculate_rbf(
     not filtered.
     """
     if len(near_z) >= 3:
-        if len(near_z) < RBF_CACHE_SIZE:
-            logging.warning(
-                "Using RBFInterpolator 'neighbors' option "
-                f"as {len(near_z)} points nearby"
-            )
         try:
             rbf_function = scipy.interpolate.RBFInterpolator(
                 y=near_points,

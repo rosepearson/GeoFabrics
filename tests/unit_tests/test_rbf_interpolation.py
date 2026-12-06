@@ -16,7 +16,7 @@ def point_cloud():
     return points
 
 
-def test_calculate_rbf_returns_scalar_without_changing_value(point_cloud):
+def test_calculate_rbf_returns_scalar_without_changing_value(point_cloud, caplog):
     xy = numpy.column_stack((point_cloud["X"], point_cloud["Y"]))
     query = numpy.array([0.5, 0.5])
     expected = RBFInterpolator(
@@ -27,10 +27,36 @@ def test_calculate_rbf_returns_scalar_without_changing_value(point_cloud):
         neighbors=dem.RBF_CACHE_SIZE,
     )([query]).item()
 
-    result = dem.calculate_rbf(xy, point_cloud["Z"], query, kernel="linear")
+    with caplog.at_level(logging.WARNING):
+        result = dem.calculate_rbf(xy, point_cloud["Z"], query, kernel="linear")
 
     assert numpy.isscalar(result)
     assert result == expected
+    assert "Using RBFInterpolator 'neighbors' option" not in caplog.text
+
+
+def test_calculate_rbf_warns_when_interpolation_fails(point_cloud, caplog):
+    xy = numpy.column_stack((point_cloud["X"], point_cloud["Y"]))
+
+    with caplog.at_level(logging.WARNING):
+        result = dem.calculate_rbf(
+            xy, point_cloud["Z"], numpy.array([0.5, 0.5]), kernel="invalid"
+        )
+
+    assert result == pytest.approx(7.5)
+    assert "RBF interpolation. Apply cubic." in caplog.text
+
+
+def test_calculate_rbf_warns_when_there_are_too_few_points(point_cloud, caplog):
+    xy = numpy.column_stack((point_cloud["X"], point_cloud["Y"]))
+
+    with caplog.at_level(logging.WARNING):
+        result = dem.calculate_rbf(
+            xy[:1], point_cloud["Z"][:1], numpy.array([0.5, 0.5]), kernel="linear"
+        )
+
+    assert result == point_cloud["Z"][0]
+    assert "Too many or few points for RBF interpolation: 1." in caplog.text
 
 
 def test_radius_rbf_elevations_can_be_assigned_to_raster(point_cloud):
