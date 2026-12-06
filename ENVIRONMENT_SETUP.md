@@ -57,6 +57,20 @@ Fully functional conda development environments for GeoFabrics on both Windows a
 
 ## Usage
 
+### GitHub Actions CI
+
+The Linux and Windows test jobs create `environment_CI.yml` using micromamba
+and conda-forge. They install GeoFabrics with `--no-deps` so pip does not
+replace the resolved geospatial libraries. Update the CI environment whenever
+project or test dependencies change. The jobs check GDAL driver availability
+and a NetCDF write/reopen round trip before running tests.
+
+The workflow caches the resolved environment separately for each OS and
+environment specification. A changed environment file creates a new cache;
+an unchanged file can reuse an existing environment without another solve.
+The file pins some important versions but is not a lockfile: a fresh solve can
+select different versions for unpinned dependencies.
+
 ### Windows: Create the Environment
 
 ```bash

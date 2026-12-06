@@ -1,6 +1,3 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
-
 name: Tests (Linux  & Windows)
 
 on: push
@@ -14,19 +11,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12"]
         os: ["ubuntu-latest", "windows-latest"]
 
     steps:
 
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v6
 
     - name: Create LFS file list
       run: git lfs ls-files --long | cut -d ' ' -f1 | sort > .lfs-assets-id
 
     - name: LFS Cache
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: .git/lfs/objects
         key: ${{ matrix.os }}-lfs-${{ hashFiles('.lfs-assets-id') }}
@@ -36,30 +32,59 @@ jobs:
     - name: Git LFS Pull
       run: git lfs pull
 
-    - name: Setup miniconda
-      uses: conda-incubator/setup-miniconda@v3
+    - name: Setup CI environment
+      uses: mamba-org/setup-micromamba@v3
       with:
-        auto-update-conda: true # false
-        miniforge-version: latest
-        channels: conda-forge
-        python-version: ${{ matrix.python-version }}
-        activate-environment: geofabrics_CI
+        micromamba-version: '2.8.1-0'
         environment-file: environment_CI.yml
-        auto-activate-base: false
-        
+        cache-environment: true
 
-    - name: Conda list
-      shell: pwsh
-      run: conda list
+    - name: List environment packages
+      run: micromamba list
 
-    - name: Conda version
-      shell: pwsh
-      run: conda -V
+    - name: Format Python code with Black
+      run: black .
 
-    - name: Install test dependencies
+    - name: Install GeoFabrics
+      run: python -m pip install --no-deps --no-build-isolation .
+
+    - name: Check geospatial environment
       run: |
-        pip install black flake8 pytest pytest-rerunfailures
+        python - <<'PY'
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
 
+        import pdal
+        import numpy as np
+        import pyproj
+        import rasterio
+        import rioxarray
+        import xarray as xr
+
+        assert pdal.Pipeline
+        pyproj.CRS.from_epsg(2193)
+        with rasterio.Env() as env:
+            drivers = env.drivers()
+            for driver in ("netCDF", "HDF5", "HDF5Image"):
+                assert driver in drivers, f"Missing GDAL driver: {driver}"
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "dem.nc"
+            expected = np.arange(6, dtype=np.float32).reshape(2, 3)
+            dem = xr.DataArray(
+                expected,
+                dims=("y", "x"),
+                coords={"y": [1006.0, 1002.0], "x": [1002.0, 1006.0, 1010.0]},
+                name="z",
+            ).rio.write_crs("EPSG:2193").rio.write_transform()
+            dem.to_dataset().to_netcdf(path, format="NETCDF4", engine="netcdf4")
+            with rioxarray.open_rasterio(path, masked=True) as reopened:
+                np.testing.assert_array_equal(
+                    reopened.squeeze("band", drop=True).values, expected
+                )
+                assert reopened.rio.crs == dem.rio.crs
+        print("Geospatial environment check passed")
+        PY
 
     - name: Create .env file with API keys
       env:
@@ -69,16 +94,10 @@ jobs:
         echo $ENV_BASE64 | base64 -d > .env
 
 
-    - name: Format Python code with Black
-      run: black .
-
     - name: Run lint with flake8
-      uses: py-actions/flake8@v2
-      with:
-          args: "--ignore=E203,W503,E712 --max-line-length=127 --exit-zero"
+      run: flake8 . --ignore=E203,W503,E712 --max-line-length=127 --exit-zero
 
 
     - name: Run tests with pytest
       run: |
-        pip install .
         pytest
