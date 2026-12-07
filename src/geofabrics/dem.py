@@ -1673,12 +1673,11 @@ class HydrologicallyConditionedDem(DemBase):
                 drop=True,
             )
 
-            # Save provided points
-            grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
-            flat_x = grid_x.flatten()
-            flat_y = grid_y.flatten()
-            flat_z = edge_dem.z.values.flatten()
-            mask_z = ~numpy.isnan(flat_z)
+            # Select edge samples without allocating full coordinate grids.
+            edge_z = edge_dem.z.values
+            mask_z = ~numpy.isnan(edge_z)
+            edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask_z)
+            edge_z = edge_z[mask_z]
 
             # Interpolate the estimated bank heights around the polygon if they exist
             if elevations.bank_heights_exist():
@@ -1686,9 +1685,7 @@ class HydrologicallyConditionedDem(DemBase):
                 bank_points = elevations.bank_height_points()
                 bank_nan_mask = numpy.logical_not(numpy.isnan(bank_points["Z"]))
                 # Interpolate from the estimated bank heights
-                xy_out = numpy.concatenate(
-                    [[flat_x[mask_z]], [flat_y[mask_z]]], axis=0
-                ).transpose()
+                xy_out = numpy.concatenate([[edge_x], [edge_y]], axis=0).transpose()
                 options = {
                     "radius": elevations.points["width"].max(),
                     "raster_type": geometry.RASTER_TYPE,
@@ -1702,25 +1699,21 @@ class HydrologicallyConditionedDem(DemBase):
                 )
 
                 # Use the estimated bank heights where lower than the DEM edge values
-                mask_z_edge = mask_z.copy()
-                mask_z_edge[:] = False
-                mask_z_edge[mask_z] = flat_z[mask_z] > estimated_edge_z
-                flat_z[mask_z_edge] = estimated_edge_z[
-                    flat_z[mask_z] > estimated_edge_z
-                ]
+                mask_z_edge = edge_z > estimated_edge_z
+                edge_z[mask_z_edge] = estimated_edge_z[mask_z_edge]
 
-            # Use the flat_x/y/z to define edge points and heights
+            # Define edge points and heights
             edge_points = numpy.empty(
-                [mask_z.sum().sum()],
+                [len(edge_z)],
                 dtype=[
                     ("X", geometry.RASTER_TYPE),
                     ("Y", geometry.RASTER_TYPE),
                     ("Z", geometry.RASTER_TYPE),
                 ],
             )
-            edge_points["X"] = flat_x[mask_z]
-            edge_points["Y"] = flat_y[mask_z]
-            edge_points["Z"] = flat_z[mask_z]
+            edge_points["X"] = edge_x
+            edge_points["Y"] = edge_y
+            edge_points["Z"] = edge_z
 
             edge_file = cache_path / f"{label}_edge_points.laz"
             pdal_pipeline_instructions = [

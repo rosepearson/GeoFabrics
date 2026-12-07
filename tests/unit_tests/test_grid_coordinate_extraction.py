@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 import logging
 
@@ -7,9 +8,9 @@ import numpy
 import pytest
 import scipy.ndimage
 import xarray
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
-from geofabrics import dem
+from geofabrics import dem, geometry
 
 
 @pytest.mark.parametrize(
@@ -130,3 +131,136 @@ def test_offshore_edge_points_match_meshgrid(monkeypatch, lazy, resolution):
         numpy.testing.assert_array_equal(
             instance._sample_foreshore_offshore_edge(), points
         )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("dtype", [numpy.float32, numpy.float64])
+@pytest.mark.parametrize("bank_heights", ["absent", "mixed", "no_neighbours"])
+def test_nearest_polygon_edge_extraction_matches_original(
+    tmp_path, monkeypatch, lazy, dtype, bank_heights
+):
+    values = (numpy.arange(81).reshape(9, 9) / 3 + 0.123456789).astype(dtype)
+    values[2, 2] = numpy.nan
+    data = dask.array.from_array(values, chunks=(3, 3)) if lazy else values
+    raster = xarray.Dataset(
+        {
+            "z": (("y", "x"), data),
+            "data_source": (("y", "x"), numpy.zeros((9, 9), dtype=dtype)),
+            "lidar_source": (("y", "x"), numpy.zeros((9, 9), dtype=dtype)),
+        },
+        coords={"x": numpy.arange(9), "y": numpy.arange(8, -1, -1)},
+    ).rio.write_crs(2193)
+    catchment = SimpleNamespace(
+        resolution=1, crs={"horizontal": 2193, "vertical": 7839}
+    )
+    elevations = object.__new__(geometry.ElevationPoints)
+    elevations.z_label = True
+    elevations._polygon = geopandas.GeoDataFrame(geometry=[box(2, 2, 6, 6)], crs=2193)
+    elevations._points = geopandas.GeoDataFrame(
+        {
+            "z": [1.1, 2.2, 3.3, 4.4],
+            "width": [0.1 if bank_heights == "no_neighbours" else 20] * 4,
+            "geometry": [Point(3, 3), Point(5, 3), Point(3, 5), Point(5, 5)],
+        },
+        crs=2193,
+    )
+    if bank_heights != "absent":
+        elevations._points["bank_height"] = [5.2, 15.3, numpy.nan, 12.4]
+
+    region = elevations.polygons.dissolve()
+    edge_roi = region.buffer(catchment.resolution)
+    edge_dem = raster.rio.clip_box(*tuple(edge_roi.total_bounds))
+    dem.DemBase._write_netcdf_conventions_in_place(edge_dem, catchment.crs)
+    edge_dem["z"] = edge_dem.z.rio.interpolate_na(method="nearest")
+    edge_dem = edge_dem.rio.clip(edge_roi, drop=True)
+    edge_dem = edge_dem.rio.clip(region.geometry, invert=True, drop=True)
+    grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
+    flat_x, flat_y, flat_z = (
+        grid_x.flatten(),
+        grid_y.flatten(),
+        edge_dem.z.values.flatten(),
+    )
+    valid = ~numpy.isnan(flat_z)
+    original_z = flat_z[valid].copy()
+    if elevations.bank_heights_exist():
+        bank_points = elevations.bank_height_points()
+        bank_points = bank_points[~numpy.isnan(bank_points["Z"])]
+        estimated = dem.elevation_from_points(
+            bank_points,
+            numpy.concatenate([[flat_x[valid]], [flat_y[valid]]], axis=0).transpose(),
+            {
+                "radius": elevations.points["width"].max(),
+                "raster_type": geometry.RASTER_TYPE,
+                "method": "linear",
+                "strict": False,
+            },
+        )
+        lower = flat_z[valid] > estimated
+        update_mask = valid.copy()
+        update_mask[:] = False
+        update_mask[valid] = lower
+        flat_z[update_mask] = estimated[lower]
+        if bank_heights == "mixed":
+            assert lower.any() and (~lower).any()
+        else:
+            assert numpy.isnan(estimated).all()
+    expected = numpy.empty(
+        valid.sum(),
+        dtype=[
+            ("X", geometry.RASTER_TYPE),
+            ("Y", geometry.RASTER_TYPE),
+            ("Z", geometry.RASTER_TYPE),
+        ],
+    )
+    expected["X"], expected["Y"], expected["Z"] = (
+        flat_x[valid],
+        flat_y[valid],
+        flat_z[valid],
+    )
+    assert len(expected) > 3
+    if bank_heights != "mixed":
+        numpy.testing.assert_array_equal(
+            expected["Z"], original_z.astype(geometry.RASTER_TYPE)
+        )
+
+    original_pipeline = dem.pdal.Pipeline
+    observed_edges = []
+    use_reference = False
+
+    def capture_pipeline(instructions, *args, **kwargs):
+        steps = json.loads(instructions)
+        if (
+            args
+            and isinstance(steps, list)
+            and steps[0].get("type") == "writers.las"
+            and steps[0]["filename"].endswith("_edge_points.laz")
+        ):
+            observed_edges.append(args[0][0].copy())
+            if use_reference:
+                args = ([expected],) + args[1:]
+        return original_pipeline(instructions, *args, **kwargs)
+
+    monkeypatch.setattr(dem.pdal, "Pipeline", capture_pipeline)
+    results = []
+    for label in ("actual", "reference"):
+        use_reference = label == "reference"
+        cache = tmp_path / label
+        cache.mkdir()
+        instance = object.__new__(dem.HydrologicallyConditionedDem)
+        instance.catchment_geometry = catchment
+        instance._raw_dem = None
+        instance._dem = raster.copy(deep=True)
+        instance.chunk_size = 4
+        instance.logger = logging.getLogger(__name__)
+        instance.add_points_within_polygon_nearest_chunked(
+            elevations=elevations,
+            method="idw",
+            cache_path=cache,
+            label="lakes",
+            k_nearest_neighbours=3,
+        )
+        results.append(instance._dem.compute(scheduler="synchronous"))
+
+    assert observed_edges[0].tobytes() == expected.tobytes()
+    xarray.testing.assert_identical(results[0], results[1])
+    assert (results[0].data_source == instance.SOURCE_CLASSIFICATION["lakes"]).any()
