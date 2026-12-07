@@ -11,11 +11,14 @@ import pdal  # noqa: F401
 
 import gc
 import re
+import weakref
 from collections import defaultdict
 from contextlib import ExitStack
 
 import pytest
 import rioxarray
+import rioxarray._io
+import xarray
 
 from geofabrics import processor
 from tests import base_test
@@ -68,18 +71,25 @@ def _extra_live_osm_attempt(request):
 
     original_query = processor._query_overpass
     original_open = rioxarray.open_rasterio
-    resources = ExitStack()
+    resources = weakref.WeakValueDictionary()
 
     def release_rasters():
         try:
-            resources.close()
+            with ExitStack() as cleanup:
+                for resource in list(resources.values()):
+                    cleanup.callback(resource.close)
         finally:
+            resources.clear()
             gc.collect()
 
     def open_raster(*args, **kwargs):
         source = original_open(*args, **kwargs)
-        # Derived xarray datasets can lose the source dataset's close callback.
-        resources.callback(source.close)
+        resources[id(source)] = source
+        if isinstance(source, xarray.DataArray):
+            # Lazy graphs can retain a manager after the source array is gone.
+            manager = source.rio._manager
+            if manager is not None:
+                resources[id(manager)] = manager
         return source
 
     request.node.stash[_raster_cleanup_key] = release_rasters
@@ -93,6 +103,7 @@ def _extra_live_osm_attempt(request):
         monkeypatch.setattr(processor, "_query_overpass", query_with_extra_attempt)
         monkeypatch.setattr(rioxarray, "open_rasterio", open_raster)
         monkeypatch.setattr(rioxarray.rioxarray, "open_rasterio", open_raster)
+        monkeypatch.setattr(rioxarray._io, "open_rasterio", open_raster)
         try:
             yield
         finally:

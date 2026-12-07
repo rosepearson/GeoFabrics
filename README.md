@@ -16,6 +16,15 @@ A peer-reviewed journal article of the package and methodogy can be found at: [h
 OpenStreetMap downloads retry transient Overpass failures up to three times, with
 short increasing delays. Persistent failures are reported with their underlying error.
 
+LiDAR loading for DEM and roughness generation streams through PDAL in batches of
+100,000 input points, retaining only coordinates and classification. Readers are
+released before the retained batches are concatenated, and a single batch needs
+no concatenation copy. Interpolation still requires the retained point cloud in
+memory; streaming does not provide spatially indexed reads of ordinary LAZ files.
+This requires PDAL Python bindings 3.5.0 or newer (`python-pdal` on conda-forge,
+`pdal` on PyPI). The general-purpose `read_file_with_pdal` reader remains eager
+and retains all dimensions.
+
 ## Documentation
 ### Wiki
 For detailed instructions on installation, usage, and testing please check out the repo [wiki](https://github.com/rosepearson/GeoFabrics/wiki).
@@ -39,6 +48,8 @@ unrelated errors are not rerun, and production retries are unchanged.
 Live-OSM tests explicitly close raster sources and run garbage collection after
 exhausted OSM failures, before a rerun, and again at class teardown. This avoids
 Windows file locks when failed attempts retain lazy datasets in tracebacks.
+Tracking uses weak references so it does not keep otherwise-unused raster
+sources open or prevent temporary filenames being reused within a run.
 
 ### API documentation
 For auto-generated API documentation, checkout the repo [pages](https://rosepearson.github.io/GeoFabrics).

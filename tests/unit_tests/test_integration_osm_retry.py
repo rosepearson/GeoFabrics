@@ -235,7 +235,8 @@ def test_integration_reruns_only_exhausted_osm_downloads(pytester):
         assert (pytester.path / name / "data" / "results" / "partial.txt").exists()
 
 
-def test_live_osm_retry_releases_raster_sources(pytester):
+@pytest.mark.parametrize("retain_source", [False, True])
+def test_live_osm_retry_releases_raster_sources(pytester, retain_source):
     repo_root = Path(__file__).resolve().parent.parent.parent
     pytester.makeini("[pytest]\nmarkers =\n    live_osm: live OSM test\n")
     pytester.makeconftest(
@@ -247,7 +248,10 @@ def test_live_osm_retry_releases_raster_sources(pytester):
         "        item.get_closest_marker('flaky').kwargs['reruns_delay'] = 0\n"
     )
     pytester.makepyfile("""
+        retain_source = RETAIN_SOURCE
         from pathlib import Path
+        import gc
+        import weakref
         import numpy
         import pytest
         import rioxarray
@@ -264,11 +268,14 @@ def test_live_osm_retry_releases_raster_sources(pytester):
             def setUpClass(cls):
                 path = Path(__file__).with_suffix('.nc')
                 if retained:
-                    assert len(closed) == 1, 'source was not explicitly closed before retry'
+                    assert len(closed) == int(retain_source)
                     # Keep the lazy failed-attempt dataset alive, like a retained traceback.
                     path.unlink()
                 xarray.Dataset(
-                    {'z': (('y', 'x'), numpy.ones((2, 2), dtype='float32'))},
+                    {
+                        name: (('y', 'x'), numpy.ones((2, 2), dtype='float32'))
+                        for name in ('z', 'data_source', 'lidar_source')
+                    },
                     coords={'x': [0., 1.], 'y': [1., 0.]},
                 ).to_netcdf(path, engine='netcdf4')
                 source = rioxarray.rioxarray.open_rasterio(path, masked=True, chunks=True)
@@ -277,10 +284,16 @@ def test_live_osm_retry_releases_raster_sources(pytester):
                     closed.append(True)
                     original_close()
                 source.set_close(close)
-                sources.append(source)
+                if retain_source:
+                    sources.append(source)
                 derived = source.where(source.notnull())
                 derived.close()
                 retained.append(derived)
+                if not retain_source:
+                    reference = weakref.ref(source)
+                    del source, original_close, close
+                    gc.collect()
+                    assert reference() is None, 'cleanup tracker retained the source'
                 if len(retained) == 1:
                     raise ConnectionError(
                         'Did not successfully download the OSM data in 4 attempts.'
@@ -288,12 +301,57 @@ def test_live_osm_retry_releases_raster_sources(pytester):
 
             def test_result(self):
                 assert len(retained) == 2
-                assert len(closed) == 1
+                assert len(closed) == int(retain_source)
 
             @classmethod
             def clean_data_folder(cls):
-                assert len(closed) == 2, 'successful attempt was not closed at teardown'
+                assert len(closed) == 2 * int(retain_source)
                 Path(__file__).with_suffix('.nc').unlink()
+        """.replace("RETAIN_SOURCE", repr(retain_source)))
+    result = pytester.runpytest_subprocess("-q")
+    result.assert_outcomes(passed=1)
+
+
+def test_live_osm_tracking_allows_same_run_raster_reuse(pytester):
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    pytester.makeini("[pytest]\nmarkers =\n    live_osm: live OSM test\n")
+    pytester.makeconftest(
+        f"import sys\nsys.path.insert(0, {str(repo_root)!r})\n"
+        "pytest_plugins = ['tests.conftest']\n"
+    )
+    pytester.makepyfile("""
+        import gc
+        import numpy
+        import pytest
+        import rioxarray
+        import xarray
+
+        @pytest.mark.live_osm
+        class TestLive:
+            def test_reuse(self, tmp_path):
+                path = tmp_path / 'raw_lidar.nc'
+                output = tmp_path / 'output.nc'
+                data = xarray.Dataset(
+                    {
+                        name: (('y', 'x'), numpy.ones((2, 2), dtype='float32'))
+                        for name in ('z', 'data_source', 'lidar_source')
+                    },
+                    coords={'x': [0., 1.], 'y': [1., 0.]},
+                )
+
+                def load_and_save():
+                    source = rioxarray.rioxarray.open_rasterio(
+                        path, masked=True, chunks={'x': 1, 'y': 1}
+                    )
+                    derived = source.where(source.notnull())
+                    derived.to_netcdf(output, engine='netcdf4')
+                    derived.close()
+
+                for _ in range(2):
+                    data.to_netcdf(path, engine='netcdf4')
+                    load_and_save()
+                    gc.collect()
+                    path.unlink()
         """)
     result = pytester.runpytest_subprocess("-q")
     result.assert_outcomes(passed=1)
