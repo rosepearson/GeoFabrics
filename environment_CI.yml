@@ -5,7 +5,7 @@ channels:
   - conda-forge
 dependencies:
   - python=3.12
-  - python-pdal>=3.3.0
+  - python-pdal>=3.5.0
   - gdal
   - libgdal-netcdf
   - libgdal-hdf5
@@ -21,6 +21,8 @@ dependencies:
   - osmpythontools=0.3.5
   - dask=2024.8.2
   - distributed=2024.8.2
+  # Match the dashboard shutdown API expected by distributed 2024.8.2.
+  - bokeh=3.5.2
   - xarray=2024.7.0
   - scipy=1.14.1
   - netcdf4
