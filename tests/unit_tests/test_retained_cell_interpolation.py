@@ -1,3 +1,6 @@
+import pdal
+
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +46,9 @@ def options():
 
 @pytest.mark.parametrize("method", ["mean", "idw", "linear", "rbf", "count"])
 def test_masked_elevation_chunk_matches_full_grid(points, options, monkeypatch, method):
+    points = points[
+        numpy.isin(points["Classification"], options["lidar_classifications_to_keep"])
+    ]
     options["method"] = method
     x = numpy.array([0, 1, 2, 10])
     y = numpy.array([1, 0, -1])
@@ -67,6 +73,9 @@ def test_masked_elevation_chunk_matches_full_grid(points, options, monkeypatch, 
 
 
 def test_masked_roughness_chunk_uses_matching_ground(points, options, monkeypatch):
+    points = points[
+        numpy.isin(points["Classification"], options["lidar_classifications_to_keep"])
+    ]
     x = numpy.array([0, 1, 2, 10])
     y = numpy.array([1, 0, -1])
     ground = numpy.arange(12, dtype=float)
@@ -126,6 +135,9 @@ def test_masked_nearest_chunk_matches_full_grid(
 @pytest.mark.parametrize("kind", ["elevation", "roughness"])
 def test_filtered_out_points_return_nan_grid(points, options, kind):
     options["lidar_classifications_to_keep"] = [99]
+    points = points[
+        numpy.isin(points["Classification"], options["lidar_classifications_to_keep"])
+    ]
     x, y = numpy.arange(3), numpy.arange(2)
     mask = numpy.array([[True, False, True], [False, True, False]])
     if kind == "elevation":
@@ -148,8 +160,27 @@ def test_empty_and_invalid_masks(points, options, kind, monkeypatch):
         "nearest": dem.elevation_over_chunk_from_nearest,
     }[kind]
     args = {
-        "elevation": (x, y, points, options),
-        "roughness": (x, y, points, ground, options),
+        "elevation": (
+            x,
+            y,
+            points[
+                numpy.isin(
+                    points["Classification"], options["lidar_classifications_to_keep"]
+                )
+            ],
+            options,
+        ),
+        "roughness": (
+            x,
+            y,
+            points[
+                numpy.isin(
+                    points["Classification"], options["lidar_classifications_to_keep"]
+                )
+            ],
+            ground,
+            options,
+        ),
         "nearest": (x, y, points, points, options),
     }[kind]
     monkeypatch.setattr(
@@ -165,9 +196,11 @@ def test_empty_and_invalid_masks(points, options, kind, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["elevation", "roughness"])
 @pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("classifications", [[2], [2, 9]])
 def test_lidar_workflow_only_queries_cells_used_in_final_dem(
-    points, options, monkeypatch, kind, chunked
+    points, options, monkeypatch, kind, chunked, classifications
 ):
+    options["lidar_classifications_to_keep"] = classifications
     x = numpy.arange(4, dtype=float)
     y = numpy.arange(3, -1, -1, dtype=float)
     original_z = numpy.array(
@@ -227,13 +260,18 @@ def test_lidar_workflow_only_queries_cells_used_in_final_dem(
         instance, "_tile_index_column_name", lambda **kwargs: (None, None)
     )
     monkeypatch.setattr(dem, "select_lidar_files", lambda **kwargs: [Path("test.laz")])
-    monkeypatch.setattr(
-        dem, "delayed_load_tiles_in_chunk", dask.delayed(lambda **kwargs: points)
-    )
+    classifications_seen = []
+
+    def load_points(*args, **kwargs):
+        classifications = kwargs["lidar_classifications_to_keep"]
+        classifications_seen.append(classifications)
+        return points[numpy.isin(points["Classification"], classifications)]
+
+    monkeypatch.setattr(dem, "delayed_load_tiles_in_chunk", dask.delayed(load_points))
     monkeypatch.setattr(
         dem,
         "read_file_with_pdal",
-        lambda *args, **kwargs: SimpleNamespace(arrays=[points]),
+        lambda *args, **kwargs: SimpleNamespace(arrays=[load_points(*args, **kwargs)]),
     )
     if kind == "elevation" and chunked:
         monkeypatch.setattr(
@@ -247,20 +285,25 @@ def test_lidar_workflow_only_queries_cells_used_in_final_dem(
     }
     options["crs"] = instance.catchment_geometry.crs
     eligible = roi & numpy.isnan(original_z if kind == "elevation" else original_zo)
+    filtered_points = points[numpy.isin(points["Classification"], classifications)]
     if kind == "elevation":
         if chunked:
-            baseline = dem.elevation_over_chunk(x, y, points, options)
+            baseline = dem.elevation_over_chunk(x, y, filtered_points, options)
         else:
-            baseline = instance._elevation_over_tile(x, y, points, options)
+            baseline = instance._elevation_over_tile(x, y, filtered_points, options)
         function_name = "elevation_from_points"
     else:
         if chunked:
             baseline = dem.roughness_over_chunk(
-                x, y, points, original_z.flatten(), options
+                x,
+                y,
+                filtered_points,
+                original_z.flatten(),
+                options,
             )
         else:
             baseline = instance._roughness_over_tile(
-                x, y, original_z.flatten(), points, options
+                x, y, original_z.flatten(), filtered_points, options
             )
         function_name = "roughness_from_points"
     original = getattr(dem, function_name)
@@ -279,6 +322,11 @@ def test_lidar_workflow_only_queries_cells_used_in_final_dem(
     assert add(info, options)
     result = instance._dem.compute(scheduler="synchronous")
 
+    assert classifications_seen
+    assert all(
+        value == options["lidar_classifications_to_keep"]
+        for value in classifications_seen
+    )
     old = original_z if kind == "elevation" else original_zo
     numpy.testing.assert_array_equal(
         result["z" if kind == "elevation" else "zo"],
@@ -290,6 +338,205 @@ def test_lidar_workflow_only_queries_cells_used_in_final_dem(
         filled = eligible & ~numpy.isnan(baseline)
         numpy.testing.assert_array_equal(result.data_source, numpy.where(filled, 1, 9))
         numpy.testing.assert_array_equal(result.lidar_source, numpy.where(filled, 7, 8))
+
+
+@pytest.fixture
+def classified_laz_files(tmp_path):
+    files = []
+    for index in range(2):
+        points = numpy.empty(
+            8,
+            dtype=[("X", float), ("Y", float), ("Z", float), ("Classification", "u1")],
+        )
+        points["X"] = 1600000 + numpy.arange(8) + index * 10
+        points["Y"] = 5200000 + numpy.arange(8)
+        points["Z"] = [-4, -3, 0, 1, 10, 11, 5, 6]
+        points["Classification"] = [2, 9, 1, 2, 7, 9, 0, 2]
+        path = tmp_path / f"classified_{index}.laz"
+        pipeline = pdal.Pipeline(
+            json.dumps(
+                [
+                    {
+                        "type": "writers.las",
+                        "filename": str(path),
+                        "a_srs": "EPSG:2193+7839",
+                        "compression": "laszip",
+                    }
+                ]
+            ),
+            [points],
+        )
+        pipeline.execute()
+        files.append(path)
+    return files
+
+
+@pytest.mark.parametrize("classifications", [[2, 9], [9], [99], []])
+@pytest.mark.parametrize("crop", [False, True])
+def test_pdal_classification_filter_matches_original_lidar_results(
+    classified_laz_files, classifications, crop, options
+):
+    crs = {"horizontal": 2193, "vertical": 7839}
+    region = (
+        geopandas.GeoDataFrame(
+            geometry=[box(1599999, 5199999, 1600014, 5200010)], crs=2193
+        )
+        if crop
+        else None
+    )
+    args = (classified_laz_files, crs, region, crs)
+    original = dem.load_tiles_in_chunk(*args)
+    filtered = dem.load_tiles_in_chunk(
+        *args, lidar_classifications_to_keep=classifications
+    )
+    expected = original[numpy.isin(original["Classification"], classifications)]
+    assert filtered.dtype == expected.dtype
+    numpy.testing.assert_array_equal(filtered, expected)
+
+    options["lidar_classifications_to_keep"] = classifications
+    options["elevation_range"] = [-3, 10]
+    x = numpy.array([1600001.0, 1600011.0, 1600013.0])
+    y = numpy.array([5200001.0, 5200002.0])
+    ground = numpy.full(len(x) * len(y), 0.0)
+    numpy.testing.assert_array_equal(
+        dem.elevation_over_chunk(x, y, filtered, options),
+        dem.elevation_over_chunk(x, y, expected, options),
+    )
+    numpy.testing.assert_array_equal(
+        dem.roughness_over_chunk(x, y, filtered, ground, options),
+        dem.roughness_over_chunk(x, y, expected, ground, options),
+    )
+
+
+@pytest.mark.parametrize("kind", ["elevation", "roughness"])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_prefiltered_lidar_skips_numpy_classification(points, options, kind, chunked):
+    class NoClassificationAccess(numpy.ndarray):
+        def __getitem__(self, key):
+            if isinstance(key, str) and key == "Classification":
+                pytest.fail("Pre-filtered points were filtered again")
+            return super().__getitem__(key)
+
+    filtered = points[points["Classification"] == 2].view(NoClassificationAccess)
+    x = numpy.arange(3)
+    y = numpy.arange(2)
+    ground = numpy.zeros(len(x) * len(y))
+    if kind == "elevation":
+        if chunked:
+            function = dem.elevation_over_chunk
+            original_args = (x, y, points[points["Classification"] == 2], options)
+            filtered_args = (x, y, filtered, options)
+        else:
+            instance = object.__new__(dem.RawDem)
+            instance.logger = logging.getLogger(__name__)
+            instance._dem = None
+            function = instance._elevation_over_tile
+            original_args = (x, y, points[points["Classification"] == 2], options)
+            filtered_args = (x, y, filtered, options)
+    elif chunked:
+        function = dem.roughness_over_chunk
+        original_args = (x, y, points[points["Classification"] == 2], ground, options)
+        filtered_args = (x, y, filtered, ground, options)
+    else:
+        instance = object.__new__(dem.RoughnessDem)
+        instance.logger = logging.getLogger(__name__)
+        instance._dem = None
+        function = instance._roughness_over_tile
+        original_args = (x, y, ground, points[points["Classification"] == 2], options)
+        filtered_args = (x, y, ground, filtered, options)
+    expected = function(*original_args)
+    result = function(*filtered_args)
+    numpy.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("kind", ["elevation", "roughness"])
+@pytest.mark.parametrize(
+    "classifications", [None, [2, 256], [-1], [2.5], ["2"], [True], [numpy.bool_(True)]]
+)
+def test_add_lidar_rejects_invalid_classifications(kind, classifications):
+    instance = object.__new__(dem.RawDem if kind == "elevation" else dem.RoughnessDem)
+    instance._dem = None
+    args = ({}, classifications) if kind == "elevation" else ({}, classifications, {})
+    message = (
+        "classifications must be provided"
+        if classifications is None
+        else "classifications must be integers"
+    )
+    with pytest.raises(ValueError, match=message):
+        instance.add_lidar(*args)
+
+
+@pytest.mark.parametrize("kind", ["elevation", "roughness"])
+@pytest.mark.parametrize("classifications", [[], [0, numpy.int64(2), 255]])
+def test_add_lidar_accepts_valid_classifications(kind, classifications, monkeypatch):
+    instance = object.__new__(dem.RawDem if kind == "elevation" else dem.RoughnessDem)
+    instance._dem = None
+    instance.chunk_size = None
+    instance.elevation_range = None
+    instance.catchment_geometry = SimpleNamespace(resolution=1, crs={})
+    instance.lidar_interpolation_method = "mean"
+    monkeypatch.setattr(instance, "_check_valid_inputs", lambda **kwargs: None)
+    received = []
+
+    def add(lidar_dataset_info, options):
+        received.append(options["lidar_classifications_to_keep"])
+        return True
+
+    monkeypatch.setattr(instance, "_add_lidar_no_chunking", add)
+    args = ({"file_paths": ["test.laz"]}, classifications)
+    if kind == "roughness":
+        args += ({},)
+    assert instance.add_lidar(*args)
+    assert received == [classifications]
+
+
+def test_pdal_classification_filter_after_reprojection_and_crop(tmp_path):
+    points = numpy.empty(
+        4, dtype=[("X", float), ("Y", float), ("Z", float), ("Classification", "u1")]
+    )
+    points["X"] = [172.0, 172.001, 172.002, 172.003]
+    points["Y"] = [-43.0] * 4
+    points["Z"] = [-3, 0, 10, 11]
+    points["Classification"] = [2, 1, 9, 2]
+    path = tmp_path / "geographic.laz"
+    pipeline = pdal.Pipeline(
+        json.dumps(
+            [
+                {
+                    "type": "writers.las",
+                    "filename": str(path),
+                    "a_srs": "EPSG:4326+7839",
+                    "scale_x": 0.000001,
+                    "scale_y": 0.000001,
+                    "compression": "laszip",
+                }
+            ]
+        ),
+        [points],
+    )
+    pipeline.execute()
+    source = {"horizontal": 4326, "vertical": 7839}
+    target = {"horizontal": 2193, "vertical": 7839}
+    projected = dem.load_tiles_in_chunk([path], source, None, target)
+    region = geopandas.GeoDataFrame(
+        geometry=[
+            box(
+                projected["X"].min() - 1,
+                projected["Y"].min() - 1,
+                projected["X"][2] + 1,
+                projected["Y"].max() + 1,
+            )
+        ],
+        crs=2193,
+    )
+    original = dem.load_tiles_in_chunk([path], source, region, target)
+    filtered = dem.load_tiles_in_chunk(
+        [path], source, region, target, lidar_classifications_to_keep=[2, 9]
+    )
+    assert 0 < len(original) < len(projected)
+    numpy.testing.assert_array_equal(
+        filtered, original[numpy.isin(original["Classification"], [2, 9])]
+    )
 
 
 @pytest.mark.parametrize("kind", ["polygon", "polygon_nearest", "ocean"])

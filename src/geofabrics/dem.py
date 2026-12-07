@@ -1974,6 +1974,22 @@ class LidarBase(DemBase):
                 f"defined for {dataset_name}"
             )
 
+    @staticmethod
+    def _check_lidar_classifications(classifications):
+        """Validate the classifications used when adding LiDAR."""
+        if classifications is None:
+            raise ValueError("LiDAR classifications must be provided.")
+        for value in classifications:
+            if (
+                isinstance(value, (bool, numpy.bool_))
+                or not isinstance(value, (int, numpy.integer))
+                or not 0 <= value <= 255
+            ):
+                raise ValueError(
+                    "LiDAR classifications must be integers between 0 and 255; "
+                    f"got {value!r}."
+                )
+
     def add_lidar(
         self,
         lidar_dataset_info: dict,
@@ -1990,7 +2006,8 @@ class LidarBase(DemBase):
         chunk_size
             The chunk size in pixels for parallel/staged processing
         lidar_classifications_to_keep
-            A list of LiDAR classifications to keep - '2' for ground, '9' for water.
+            LiDAR classifications to keep, as integers from 0 to 255. An empty
+            list keeps no points. '2' is ground and '9' is water.
             See https://www.asprs.org/wp-content/uploads/2010/12/LAS_1_4_r13.pdf for
             standard list
         meta_data
@@ -2182,7 +2199,8 @@ class RawDem(LidarBase):
             A dictionary of information for each specified LIDAR dataset - For
             each this includes: a list of LAS files, CRS, and tile index file.
         lidar_classifications_to_keep
-            A list of LiDAR classifications to keep - '2' for ground, '9' for water.
+            LiDAR classifications to keep, as integers from 0 to 255. An empty
+            list keeps no points. '2' is ground and '9' is water.
             See https://www.asprs.org/wp-content/uploads/2010/12/LAS_1_4_r13.pdf for
             standard list
         meta_data
@@ -2191,6 +2209,7 @@ class RawDem(LidarBase):
         """
 
         # Check valid inputs
+        self._check_lidar_classifications(lidar_classifications_to_keep)
         self._check_valid_inputs(lidar_dataset_info=lidar_dataset_info)
 
         if len(lidar_dataset_info["file_paths"]) == 0:
@@ -2378,6 +2397,9 @@ class RawDem(LidarBase):
                     source_crs=source_crs,
                     chunk_region_to_tile=chunk_region_to_tile,
                     crs=raster_options["crs"],
+                    lidar_classifications_to_keep=raster_options[
+                        "lidar_classifications_to_keep"
+                    ],
                 )
                 # Rasterise tiles
                 delayed_chunked_x.append(
@@ -2454,6 +2476,7 @@ class RawDem(LidarBase):
             source_crs=source_crs,
             region_to_tile=region_to_rasterise,
             crs=options["crs"],
+            lidar_classifications_to_keep=options["lidar_classifications_to_keep"],
         )
 
         # Load LiDAR points from pipeline
@@ -2494,15 +2517,7 @@ class RawDem(LidarBase):
         output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give elevation. Does not require a tile
-        index file."""
-
-        # keep only the specified classifications (should be ground / water)
-        classification_mask = numpy.zeros_like(
-            tile_points["Classification"], dtype=bool
-        )
-        for classification in options["lidar_classifications_to_keep"]:
-            classification_mask[tile_points["Classification"] == classification] = True
-        tile_points = tile_points[classification_mask]
+        index file. Points must already be filtered to the desired classifications."""
 
         if len(tile_points) == 0:
             self.logger.warning(
@@ -3207,7 +3222,8 @@ class RoughnessDem(LidarBase):
             Information for the specified LiDAR input, including its files,
             CRS, and optional tile index.
         lidar_classifications_to_keep
-            A list of LiDAR classifications to keep - '2' for ground, '9' for water.
+            LiDAR classifications to keep, as integers from 0 to 255. An empty
+            list keeps no points. '2' is ground and '9' is water.
             See https://www.asprs.org/wp-content/uploads/2010/12/LAS_1_4_r13.pdf for
             standard list
         parameters
@@ -3220,6 +3236,7 @@ class RoughnessDem(LidarBase):
         """
 
         # Check valid inputs
+        self._check_lidar_classifications(lidar_classifications_to_keep)
         self._check_valid_inputs(lidar_dataset_info=lidar_dataset_info)
 
         # create dictionary defining raster options
@@ -3305,7 +3322,6 @@ class RoughnessDem(LidarBase):
         """Create a roughness layer with estimates where there is LiDAR from a set of
         tiled LiDAR files. Read these in over non-overlapping chunks and then combine.
         """
-
         # get chunks to tile over
         chunked_dim_x, chunked_dim_y = self._chunks_from_dem(self.chunk_size, self._dem)
 
@@ -3395,6 +3411,9 @@ class RoughnessDem(LidarBase):
                     source_crs=source_crs,
                     chunk_region_to_tile=chunk_region_to_tile,
                     crs=raster_options["crs"],
+                    lidar_classifications_to_keep=raster_options[
+                        "lidar_classifications_to_keep"
+                    ],
                 )
                 # Rasterise tiles
                 xy_ground = self._dem.z.sel(
@@ -3463,6 +3482,7 @@ class RoughnessDem(LidarBase):
             source_crs=source_crs,
             region_to_tile=region_to_rasterise,
             crs=options["crs"],
+            lidar_classifications_to_keep=options["lidar_classifications_to_keep"],
         )
 
         # Load LiDAR points from pipeline
@@ -3497,15 +3517,7 @@ class RoughnessDem(LidarBase):
         output_mask: numpy.ndarray | None = None,
     ):
         """Rasterise all points within a tile to give roughness. Does not require a tile
-        index file."""
-
-        # keep only the specified classifications (should be ground cover)
-        classification_mask = numpy.zeros_like(
-            tile_points["Classification"], dtype=bool
-        )
-        for classification in options["lidar_classifications_to_keep"]:
-            classification_mask[tile_points["Classification"] == classification] = True
-        tile_points = tile_points[classification_mask]
+        index file. Points must already be filtered to the desired classifications."""
 
         if len(tile_points) == 0:
             self.logger.warning(
@@ -3598,9 +3610,10 @@ class RoughnessDem(LidarBase):
 
 def read_file_with_pdal(
     lidar_file: str | pathlib.Path,
-    region_to_tile: geopandas.GeoDataFrame,
+    region_to_tile: geopandas.GeoDataFrame | None,
     crs: dict,
-    source_crs: dict = None,
+    source_crs: dict | None = None,
+    lidar_classifications_to_keep: list[int] | None = None,
 ):
     """Read a LAS/LAZ tile, reproject it, and optionally crop it with PDAL.
 
@@ -3616,6 +3629,10 @@ def read_file_with_pdal(
     source_crs
         Optional source CRS dictionary with the same keys. If omitted, PDAL
         uses the CRS recorded in the file.
+    lidar_classifications_to_keep
+        Optional LAS classifications to retain after reprojection and cropping,
+        as integers between 0 and 255. An empty list keeps no points; if omitted
+        or None, all points are returned. The caller must validate these values.
 
     Returns
     -------
@@ -3651,6 +3668,17 @@ def read_file_with_pdal(
             {
                 "type": "filters.crop",
                 "polygon": str(region_to_tile.loc[0].geometry),
+            }
+        )
+
+    if lidar_classifications_to_keep is not None:
+        expression = " || ".join(
+            f"Classification == {int(value)}" for value in lidar_classifications_to_keep
+        )
+        pdal_pipeline_instructions.append(
+            {
+                "type": "filters.expression",
+                "expression": expression or "Classification < 0",
             }
         )
 
@@ -4270,9 +4298,10 @@ def select_lidar_files(
 
 def load_tiles_in_chunk(
     lidar_files: typing.List[pathlib.Path],
-    source_crs: dict,
-    chunk_region_to_tile: geopandas.GeoDataFrame,
+    source_crs: dict | None,
+    chunk_region_to_tile: geopandas.GeoDataFrame | None,
     crs: dict,
+    lidar_classifications_to_keep: list[int] | None = None,
 ):
     """Read, reproject, and optionally crop LiDAR tiles for a raster chunk.
 
@@ -4288,6 +4317,10 @@ def load_tiles_in_chunk(
         must contain a row with index ``0``. An empty region reads no files.
     crs
         Target CRS dictionary with ``horizontal`` and ``vertical`` EPSG codes.
+    lidar_classifications_to_keep
+        Optional LAS classifications to retain before concatenating files, as
+        integers between 0 and 255. The caller must validate these values.
+        None keeps all points; an empty list keeps none.
 
     Returns
     -------
@@ -4316,6 +4349,7 @@ def load_tiles_in_chunk(
                 region_to_tile=chunk_region_to_tile,
                 source_crs=source_crs,
                 crs=crs,
+                lidar_classifications_to_keep=lidar_classifications_to_keep,
             )
             lidar_points.append(pdal_pipeline.arrays[0])
     if len(lidar_points) > 0:
@@ -4424,19 +4458,17 @@ def roughness_over_chunk(
         One-dimensional raster coordinate arrays; output rows follow
         ``dim_y`` and columns follow ``dim_x``.
     tile_points
-        Structured LiDAR points with ``X``, ``Y``, ``Z``, and
-        ``Classification`` fields.
+        Structured LiDAR points with ``X``, ``Y``, and ``Z`` fields. The
+        caller must filter points to the desired classifications.
     xy_ground
         Ground elevation for each output grid cell, flattened in the same
         order as the meshgrid of ``dim_x`` and ``dim_y``.
     options
-        Roughness options, including ``lidar_classifications_to_keep``,
-        optional ``elevation_range``, and the options required by
-        :func:`roughness_from_points`.
+        Roughness options, including optional ``elevation_range`` and the
+        options required by :func:`roughness_from_points`.
     output_mask
         Optional boolean grid selecting cells to calculate. Unselected cells
         are returned as NaN. The complete point cloud remains available.
-
     Returns
     -------
     numpy.ndarray
@@ -4445,6 +4477,8 @@ def roughness_over_chunk(
 
     Notes
     -----
+    Classification filtering was previously performed by this function; callers
+    must now supply prefiltered points. Elevation-range filtering remains here.
     Coordinate values and search radii use the units of the horizontal CRS;
     output roughness uses the input elevation units.
     """
@@ -4458,12 +4492,6 @@ def roughness_over_chunk(
     if len(tile_points) == 0:
         logger.debug("The latest chunk has no data and is being ignored.")
         return grid_z
-    # keep only the specified classifications (should be ground cover)
-    classification_mask = numpy.zeros_like(tile_points["Classification"], dtype=bool)
-    for classification in options["lidar_classifications_to_keep"]:
-        classification_mask[tile_points["Classification"] == classification] = True
-    tile_points = tile_points[classification_mask]
-
     # optionally filter to within the specified elevation range
     elevation_range = options["elevation_range"]
     if elevation_range is not None:
@@ -4501,15 +4529,14 @@ def elevation_over_chunk(
         One-dimensional raster coordinate arrays; output rows follow
         ``dim_y`` and columns follow ``dim_x``.
     tile_points
-        Structured point array with ``X``, ``Y``, and ``Z`` fields. If
-        configured, it must also contain ``Classification``.
+        Structured point array with ``X``, ``Y``, and ``Z`` fields. The
+        caller must filter LiDAR points to the desired classifications.
     options
         Interpolation options, including ``radius`` and ``raster_type``;
-        optional classification and elevation-range filters are also applied.
+        an optional elevation-range filter is also applied.
     output_mask
         Optional boolean grid selecting cells to interpolate. Unselected cells
         are returned as NaN. The complete point cloud remains available.
-
     Returns
     -------
     numpy.ndarray
@@ -4518,6 +4545,8 @@ def elevation_over_chunk(
 
     Notes
     -----
+    Classification filtering was previously performed by this function; callers
+    must now supply prefiltered LiDAR points. Elevation-range filtering remains here.
     Query coordinates and ``options["radius"]`` use the horizontal CRS units;
     returned elevations use the input Z units. Non-finite points are not
     explicitly filtered.
@@ -4532,16 +4561,6 @@ def elevation_over_chunk(
     if len(tile_points) == 0:
         logger.debug(" The latest chunk has no data and is being ignored.")
         return grid_z
-    # keep only the specified classifications (should be ground / water)
-    # Not used for coarse DEM
-    if "lidar_classifications_to_keep" in options:
-        classification_mask = numpy.zeros_like(
-            tile_points["Classification"], dtype=bool
-        )
-        for classification in options["lidar_classifications_to_keep"]:
-            classification_mask[tile_points["Classification"] == classification] = True
-        tile_points = tile_points[classification_mask]
-
     # optionally filter to within the specified elevation range
     elevation_range = options["elevation_range"]
     if elevation_range is not None:
