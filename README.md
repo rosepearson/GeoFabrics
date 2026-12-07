@@ -36,6 +36,9 @@ Install the `dev` extras to enable integration-test retries with
 attempts. Live-OSM tests make one additional test-only request attempt, then
 can rerun twice with 120 seconds between reruns. Assertion failures and
 unrelated errors are not rerun, and production retries are unchanged.
+Live-OSM tests explicitly close raster sources and run garbage collection after
+exhausted OSM failures, before a rerun, and again at class teardown. This avoids
+Windows file locks when failed attempts retain lazy datasets in tracebacks.
 
 ### API documentation
 For auto-generated API documentation, checkout the repo [pages](https://rosepearson.github.io/GeoFabrics).

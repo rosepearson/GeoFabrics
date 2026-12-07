@@ -10,14 +10,18 @@ See: https://github.com/PDAL/PDAL/issues/4408
 import pdal  # noqa: F401
 
 import gc
+import re
 from collections import defaultdict
+from contextlib import ExitStack
 
 import pytest
+import rioxarray
 
 from geofabrics import processor
 from tests import base_test
 
 _reports_key = pytest.StashKey()
+_raster_cleanup_key = pytest.StashKey()
 
 
 def pytest_collection_modifyitems(items):
@@ -57,11 +61,28 @@ def _query_overpass_with_extra_attempt(original_query, query, logger, date=None)
 
 @pytest.fixture(scope="class", autouse=True)
 def _extra_live_osm_attempt(request):
+    """Add the live-OSM request attempt and release raster sources between runs."""
     if not request.node.get_closest_marker("live_osm"):
         yield
         return
 
     original_query = processor._query_overpass
+    original_open = rioxarray.open_rasterio
+    resources = ExitStack()
+
+    def release_rasters():
+        try:
+            resources.close()
+        finally:
+            gc.collect()
+
+    def open_raster(*args, **kwargs):
+        source = original_open(*args, **kwargs)
+        # Derived xarray datasets can lose the source dataset's close callback.
+        resources.callback(source.close)
+        return source
+
+    request.node.stash[_raster_cleanup_key] = release_rasters
     with pytest.MonkeyPatch.context() as monkeypatch:
 
         def query_with_extra_attempt(query, logger, date=None):
@@ -70,7 +91,13 @@ def _extra_live_osm_attempt(request):
             )
 
         monkeypatch.setattr(processor, "_query_overpass", query_with_extra_attempt)
-        yield
+        monkeypatch.setattr(rioxarray, "open_rasterio", open_raster)
+        monkeypatch.setattr(rioxarray.rioxarray, "open_rasterio", open_raster)
+        try:
+            yield
+        finally:
+            release_rasters()
+            del request.node.stash[_raster_cleanup_key]
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -79,6 +106,20 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     reports = item.stash.setdefault(_reports_key, {})
     reports[report.when] = report
+    if (
+        report.failed
+        and call.excinfo is not None
+        and isinstance(call.excinfo.value, ConnectionError)
+        and re.fullmatch(
+            r"Did not successfully download the OSM data in \d+ attempts\.",
+            str(call.excinfo.value),
+        )
+    ):
+        cls = item.getparent(pytest.Class)
+        if cls is not None:
+            release_rasters = cls.stash.get(_raster_cleanup_key, None)
+            if release_rasters is not None:
+                release_rasters()
 
 
 def pytest_sessionfinish(session, exitstatus):

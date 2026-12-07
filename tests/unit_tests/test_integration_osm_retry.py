@@ -233,3 +233,67 @@ def test_integration_reruns_only_exhausted_osm_downloads(pytester):
         "TestAssertion",
     ):
         assert (pytester.path / name / "data" / "results" / "partial.txt").exists()
+
+
+def test_live_osm_retry_releases_raster_sources(pytester):
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    pytester.makeini("[pytest]\nmarkers =\n    live_osm: live OSM test\n")
+    pytester.makeconftest(
+        f"import sys\nsys.path.insert(0, {str(repo_root)!r})\n"
+        "pytest_plugins = ['tests.conftest']\n"
+        "\n"
+        "def pytest_collection_finish(session):\n"
+        "    for item in session.items:\n"
+        "        item.get_closest_marker('flaky').kwargs['reruns_delay'] = 0\n"
+    )
+    pytester.makepyfile("""
+        from pathlib import Path
+        import numpy
+        import pytest
+        import rioxarray
+        import xarray
+        from tests.base_test import Test as Base
+
+        retained = []
+        sources = []
+        closed = []
+
+        @pytest.mark.live_osm
+        class TestLive(Base):
+            @classmethod
+            def setUpClass(cls):
+                path = Path(__file__).with_suffix('.nc')
+                if retained:
+                    assert len(closed) == 1, 'source was not explicitly closed before retry'
+                    # Keep the lazy failed-attempt dataset alive, like a retained traceback.
+                    path.unlink()
+                xarray.Dataset(
+                    {'z': (('y', 'x'), numpy.ones((2, 2), dtype='float32'))},
+                    coords={'x': [0., 1.], 'y': [1., 0.]},
+                ).to_netcdf(path, engine='netcdf4')
+                source = rioxarray.rioxarray.open_rasterio(path, masked=True, chunks=True)
+                original_close = source._close
+                def close():
+                    closed.append(True)
+                    original_close()
+                source.set_close(close)
+                sources.append(source)
+                derived = source.where(source.notnull())
+                derived.close()
+                retained.append(derived)
+                if len(retained) == 1:
+                    raise ConnectionError(
+                        'Did not successfully download the OSM data in 4 attempts.'
+                    )
+
+            def test_result(self):
+                assert len(retained) == 2
+                assert len(closed) == 1
+
+            @classmethod
+            def clean_data_folder(cls):
+                assert len(closed) == 2, 'successful attempt was not closed at teardown'
+                Path(__file__).with_suffix('.nc').unlink()
+        """)
+    result = pytester.runpytest_subprocess("-q")
+    result.assert_outcomes(passed=1)

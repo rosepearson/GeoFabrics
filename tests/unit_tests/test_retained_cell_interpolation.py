@@ -408,6 +408,65 @@ def test_pdal_classification_filter_matches_original_lidar_results(
     )
 
 
+def test_load_tiles_handles_missing_pdal_views(points, monkeypatch):
+    views = [[], [points[:2]], [], [points[2:4], points[4:]]]
+    monkeypatch.setattr(
+        dem,
+        "read_file_with_pdal",
+        lambda **kwargs: SimpleNamespace(arrays=views.pop(0)),
+    )
+    result = dem.load_tiles_in_chunk(
+        [Path(f"tile_{i}.laz") for i in range(4)],
+        None,
+        None,
+        {},
+        lidar_classifications_to_keep=[2],
+    )
+    numpy.testing.assert_array_equal(result, points)
+    monkeypatch.setattr(
+        dem, "read_file_with_pdal", lambda **kwargs: SimpleNamespace(arrays=[])
+    )
+    empty = dem.load_tiles_in_chunk([Path("empty.laz")], None, None, {})
+    assert len(empty) == 0
+
+
+@pytest.mark.parametrize("kind", ["elevation", "roughness"])
+@pytest.mark.parametrize("empty_view", [False, True])
+def test_unchunked_lidar_without_retained_points_leaves_dem_unchanged(
+    points, options, monkeypatch, kind, empty_view
+):
+    instance = object.__new__(dem.RawDem if kind == "elevation" else dem.RoughnessDem)
+    instance._dem = xarray.Dataset(
+        {
+            "z": (("y", "x"), numpy.full((2, 2), numpy.nan)),
+            "zo": (("y", "x"), numpy.full((2, 2), numpy.nan)),
+        },
+        coords={"x": [0, 1], "y": [1, 0]},
+    )
+    before = instance._dem.copy(deep=True)
+    instance.chunk_size = None
+    instance.logger = logging.getLogger(__name__)
+    instance.drop_offshore_lidar = {"test": False}
+    polygon = geopandas.GeoDataFrame(geometry=[box(-1, -1, 2, 2)], crs=2193)
+    instance.catchment_geometry = SimpleNamespace(catchment=polygon)
+    monkeypatch.setattr(
+        dem,
+        "clip_mask",
+        lambda array, *args, **kwargs: xarray.ones_like(array, dtype=bool),
+    )
+    monkeypatch.setattr(
+        dem,
+        "read_file_with_pdal",
+        lambda *args, **kwargs: SimpleNamespace(
+            arrays=[points[:0]] if empty_view else []
+        ),
+    )
+    options["crs"] = {"horizontal": 2193, "vertical": 7839}
+    info = {"name": "test", "file_paths": [Path("empty.laz")], "crs": None}
+    assert instance._add_lidar_no_chunking(info, options) is False
+    xarray.testing.assert_identical(instance._dem, before)
+
+
 @pytest.mark.parametrize("kind", ["elevation", "roughness"])
 @pytest.mark.parametrize("chunked", [False, True])
 def test_prefiltered_lidar_skips_numpy_classification(points, options, kind, chunked):

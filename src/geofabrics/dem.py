@@ -2480,7 +2480,13 @@ class RawDem(LidarBase):
         )
 
         # Load LiDAR points from pipeline
-        tile_points = pdal_pipeline.arrays[0]
+        arrays = pdal_pipeline.arrays
+        if not arrays or len(arrays[0]) == 0:
+            self.logger.info(
+                f"No LiDAR points remain after filtering {lidar_file}; skipping dataset."
+            )
+            return False
+        tile_points = arrays[0]
 
         # Create elevation raster
         raster_values = self._elevation_over_tile(
@@ -3486,7 +3492,13 @@ class RoughnessDem(LidarBase):
         )
 
         # Load LiDAR points from pipeline
-        tile_array = pdal_pipeline.arrays[0]
+        arrays = pdal_pipeline.arrays
+        if not arrays or len(arrays[0]) == 0:
+            self.logger.info(
+                f"No LiDAR points remain after filtering {lidar_file}; skipping dataset."
+            )
+            return False
+        tile_array = arrays[0]
 
         # Estimate roughness over the region
         raster_values = self._roughness_over_tile(
@@ -3638,7 +3650,7 @@ def read_file_with_pdal(
     -------
     pdal.Pipeline
         Executed PDAL pipeline. Point arrays are available on its ``arrays``
-        attribute.
+        attribute, which may be an empty list when no points survive filtering.
     """
 
     # Define instructions for loading in LiDAR
@@ -4326,7 +4338,7 @@ def load_tiles_in_chunk(
     -------
     numpy.ndarray or list
         Concatenated structured point array, or an empty list if no file was
-        read.
+        read or PDAL returned no point views.
     """
 
     logger.debug(f"Reading all {len(lidar_files)} files in chunk.")
@@ -4351,7 +4363,10 @@ def load_tiles_in_chunk(
                 crs=crs,
                 lidar_classifications_to_keep=lidar_classifications_to_keep,
             )
-            lidar_points.append(pdal_pipeline.arrays[0])
+            arrays = pdal_pipeline.arrays
+            if not arrays:
+                logger.debug(f"No LiDAR points remain after filtering {lidar_file}.")
+            lidar_points.extend(arrays)
     if len(lidar_points) > 0:
         lidar_points = numpy.concatenate(lidar_points)
     return lidar_points
