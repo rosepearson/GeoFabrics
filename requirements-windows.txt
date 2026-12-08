@@ -1,8 +1,9 @@
 # Windows development requirements
 # Install this AFTER creating the conda environment with environment_windows.yml
-# This ensures python-pdal from conda-forge is not overridden by pip
+# That environment installs PDAL's Python bindings (python-pdal) and native
+# PDAL, GDAL, PROJ and GEOS libraries from conda-forge.
 
-# Core GeoFabrics dependencies (python-pdal is provided by conda-forge, NOT pip)
+# Core GeoFabrics dependencies (PDAL is supplied by the conda environment above)
 dask
 distributed
 rioxarray
@@ -29,6 +30,9 @@ black
 check-manifest
 pip-tools
 
-# GeoFabrics itself in editable mode
-# This includes all dependencies from pyproject.toml except python-pdal
-# Install with: pip install -e /path/to/geofabrics --no-deps (after conda env created)
+# After activating the conda environment, run these separately from the repo root:
+# 1. Install the requirements listed above:
+#    python -m pip install -r requirements-windows.txt
+# 2. Install GeoFabrics itself in editable mode:
+#    python -m pip install -e . --no-deps
+# --no-deps skips ALL dependency installation; it does not read this requirements file.

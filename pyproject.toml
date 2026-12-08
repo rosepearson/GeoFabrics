@@ -24,7 +24,7 @@ keywords = ["GeoFabrics", "DEM", "Roughness", "Hydrologically conditioned", "LiD
 dependencies = [
     "dask",
     "distributed",
-    "python-pdal",
+    "pdal>=3.5.0",
     "rioxarray",
     "geoapis",
     "netcdf4",

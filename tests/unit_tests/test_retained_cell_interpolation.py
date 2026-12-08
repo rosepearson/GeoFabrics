@@ -2,6 +2,7 @@ import pdal
 
 import json
 import logging
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -270,8 +271,8 @@ def test_lidar_workflow_only_queries_cells_used_in_final_dem(
     monkeypatch.setattr(dem, "delayed_load_tiles_in_chunk", dask.delayed(load_points))
     monkeypatch.setattr(
         dem,
-        "read_file_with_pdal",
-        lambda *args, **kwargs: SimpleNamespace(arrays=[load_points(*args, **kwargs)]),
+        "load_tiles_in_chunk",
+        load_points,
     )
     if kind == "elevation" and chunked:
         monkeypatch.setattr(
@@ -385,13 +386,23 @@ def test_pdal_classification_filter_matches_original_lidar_results(
         else None
     )
     args = (classified_laz_files, crs, region, crs)
-    original = dem.load_tiles_in_chunk(*args)
+    original = numpy.concatenate(
+        [
+            dem.read_file_with_pdal(path, region, crs, source_crs=crs).arrays[0]
+            for path in classified_laz_files
+        ]
+    )
     filtered = dem.load_tiles_in_chunk(
         *args, lidar_classifications_to_keep=classifications
     )
     expected = original[numpy.isin(original["Classification"], classifications)]
-    assert filtered.dtype == expected.dtype
-    numpy.testing.assert_array_equal(filtered, expected)
+    if len(expected) == 0:
+        assert len(filtered) == 0
+    else:
+        assert set(filtered.dtype.names) == {"X", "Y", "Z", "Classification"}
+        assert filtered.dtype.itemsize == 25
+        for name in filtered.dtype.names:
+            numpy.testing.assert_array_equal(filtered[name], expected[name])
 
     options["lidar_classifications_to_keep"] = classifications
     options["elevation_range"] = [-3, 10]
@@ -408,13 +419,32 @@ def test_pdal_classification_filter_matches_original_lidar_results(
     )
 
 
-def test_load_tiles_handles_missing_pdal_views(points, monkeypatch):
-    views = [[], [points[:2]], [], [points[2:4], points[4:]]]
-    monkeypatch.setattr(
-        dem,
-        "read_file_with_pdal",
-        lambda **kwargs: SimpleNamespace(arrays=views.pop(0)),
-    )
+def test_streamed_lidar_releases_readers_and_handles_empty_batches(points, monkeypatch):
+    batches = [[], [points[:0], points[:2]], [], [points[2:4], points[4:]]]
+    readers = []
+    concatenate = numpy.concatenate
+
+    class Pipeline:
+        def __init__(self, batches):
+            self.batches = batches
+
+        def iterator(self, **kwargs):
+            assert kwargs["prefetch"] == 0
+            assert kwargs["allowed_dims"] == ["X", "Y", "Z", "Classification"]
+            return iter(self.batches)
+
+    def build(**kwargs):
+        assert all(reader() is None for reader in readers)
+        reader = Pipeline(batches.pop(0))
+        readers.append(weakref.ref(reader))
+        return reader
+
+    def concatenate_after_release(arrays):
+        assert all(reader() is None for reader in readers)
+        return concatenate(arrays)
+
+    monkeypatch.setattr(dem, "_build_lidar_pipeline", build)
+    monkeypatch.setattr(dem.numpy, "concatenate", concatenate_after_release)
     result = dem.load_tiles_in_chunk(
         [Path(f"tile_{i}.laz") for i in range(4)],
         None,
@@ -423,11 +453,87 @@ def test_load_tiles_handles_missing_pdal_views(points, monkeypatch):
         lidar_classifications_to_keep=[2],
     )
     numpy.testing.assert_array_equal(result, points)
-    monkeypatch.setattr(
-        dem, "read_file_with_pdal", lambda **kwargs: SimpleNamespace(arrays=[])
+    batches.append([])
+    empty = dem.load_tiles_in_chunk(
+        [Path("empty.laz")], None, None, {}, lidar_classifications_to_keep=[2]
     )
-    empty = dem.load_tiles_in_chunk([Path("empty.laz")], None, None, {})
     assert len(empty) == 0
+
+
+def test_streamed_lidar_single_batch_is_not_copied(points, monkeypatch):
+    monkeypatch.setattr(
+        dem,
+        "_build_lidar_pipeline",
+        lambda **kwargs: SimpleNamespace(iterator=lambda **kwargs: iter([points])),
+    )
+    result = dem.load_tiles_in_chunk([Path("single.laz")], None, None, {})
+    assert result is points
+
+
+def test_streamed_lidar_matches_eager_across_batch_and_file_boundaries(
+    tmp_path, options
+):
+    points = numpy.empty(
+        100_003,
+        dtype=[
+            ("X", float),
+            ("Y", float),
+            ("Z", float),
+            ("Classification", "u1"),
+            ("Intensity", "u2"),
+        ],
+    )
+    index = numpy.arange(len(points))
+    points["X"] = 1600000 + (index % 1000) * 0.1
+    points["Y"] = 5200000 + (index // 1000) * 0.1
+    points["Z"] = (index % 31) * 0.1
+    points["Classification"] = numpy.where(index % 3 == 0, 9, 2)
+    points["Intensity"] = index % 256
+    files = []
+    crs = {"horizontal": 2193, "vertical": 7839}
+    for offset in (0, 100):
+        path = tmp_path / f"batch_{offset}.laz"
+        points["Z"] += offset
+        pipeline = pdal.Pipeline(
+            json.dumps(
+                [
+                    {
+                        "type": "writers.las",
+                        "filename": str(path),
+                        "a_srs": "EPSG:2193+7839",
+                        "compression": "laszip",
+                    }
+                ]
+            ),
+            [points],
+        )
+        pipeline.execute()
+        files.append(path)
+    expected = numpy.concatenate(
+        [dem.read_file_with_pdal(path, None, crs).arrays[0] for path in files]
+    )
+    unfiltered = dem.load_tiles_in_chunk(files, None, None, crs)
+    assert set(unfiltered.dtype.names) == {"X", "Y", "Z"}
+    for name in unfiltered.dtype.names:
+        numpy.testing.assert_array_equal(unfiltered[name], expected[name])
+    streamed = dem.load_tiles_in_chunk(
+        files, None, None, crs, lidar_classifications_to_keep=[2, 9]
+    )
+    assert set(streamed.dtype.names) == {"X", "Y", "Z", "Classification"}
+    for name in streamed.dtype.names:
+        numpy.testing.assert_array_equal(streamed[name], expected[name])
+    options["elevation_range"] = None
+    x = numpy.array([1600001.0, 1600050.0, 1600098.0])
+    y = numpy.array([5200001.0, 5200005.0, 5200009.0])
+    ground = numpy.zeros(len(x) * len(y))
+    numpy.testing.assert_array_equal(
+        dem.elevation_over_chunk(x, y, streamed, options),
+        dem.elevation_over_chunk(x, y, expected, options),
+    )
+    numpy.testing.assert_array_equal(
+        dem.roughness_over_chunk(x, y, streamed, ground, options),
+        dem.roughness_over_chunk(x, y, expected, ground, options),
+    )
 
 
 @pytest.mark.parametrize("kind", ["elevation", "roughness"])
@@ -456,10 +562,8 @@ def test_unchunked_lidar_without_retained_points_leaves_dem_unchanged(
     )
     monkeypatch.setattr(
         dem,
-        "read_file_with_pdal",
-        lambda *args, **kwargs: SimpleNamespace(
-            arrays=[points[:0]] if empty_view else []
-        ),
+        "load_tiles_in_chunk",
+        lambda *args, **kwargs: points[:0] if empty_view else [],
     )
     options["crs"] = {"horizontal": 2193, "vertical": 7839}
     info = {"name": "test", "file_paths": [Path("empty.laz")], "crs": None}
@@ -593,9 +697,11 @@ def test_pdal_classification_filter_after_reprojection_and_crop(tmp_path):
         [path], source, region, target, lidar_classifications_to_keep=[2, 9]
     )
     assert 0 < len(original) < len(projected)
-    numpy.testing.assert_array_equal(
-        filtered, original[numpy.isin(original["Classification"], [2, 9])]
-    )
+    expected = dem.read_file_with_pdal(
+        path, region, target, source_crs=source, lidar_classifications_to_keep=[2, 9]
+    ).arrays[0]
+    for name in filtered.dtype.names:
+        numpy.testing.assert_array_equal(filtered[name], expected[name])
 
 
 @pytest.mark.parametrize("kind", ["polygon", "polygon_nearest", "ocean"])

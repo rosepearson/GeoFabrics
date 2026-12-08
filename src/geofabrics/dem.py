@@ -2470,29 +2470,24 @@ class RawDem(LidarBase):
             )
             return False
 
-        # Use PDAL to load in file
-        pdal_pipeline = read_file_with_pdal(
-            lidar_file,
+        region_points = load_tiles_in_chunk(
+            lidar_files=[lidar_file],
             source_crs=source_crs,
-            region_to_tile=region_to_rasterise,
+            chunk_region_to_tile=region_to_rasterise,
             crs=options["crs"],
             lidar_classifications_to_keep=options["lidar_classifications_to_keep"],
         )
-
-        # Load LiDAR points from pipeline
-        arrays = pdal_pipeline.arrays
-        if not arrays or len(arrays[0]) == 0:
+        if len(region_points) == 0:
             self.logger.info(
                 f"No LiDAR points remain after filtering {lidar_file}; skipping dataset."
             )
             return False
-        tile_points = arrays[0]
 
         # Create elevation raster
         raster_values = self._elevation_over_tile(
             dim_x=self._dem.x,
             dim_y=self._dem.y,
-            tile_points=tile_points,
+            tile_points=region_points,
             options=options,
             output_mask=output_mask.values,
         )
@@ -3482,29 +3477,24 @@ class RoughnessDem(LidarBase):
             )
             return False
 
-        # Use PDAL to load in file
-        pdal_pipeline = read_file_with_pdal(
-            lidar_file,
+        region_points = load_tiles_in_chunk(
+            lidar_files=[lidar_file],
             source_crs=source_crs,
-            region_to_tile=region_to_rasterise,
+            chunk_region_to_tile=region_to_rasterise,
             crs=options["crs"],
             lidar_classifications_to_keep=options["lidar_classifications_to_keep"],
         )
-
-        # Load LiDAR points from pipeline
-        arrays = pdal_pipeline.arrays
-        if not arrays or len(arrays[0]) == 0:
+        if len(region_points) == 0:
             self.logger.info(
                 f"No LiDAR points remain after filtering {lidar_file}; skipping dataset."
             )
             return False
-        tile_array = arrays[0]
 
         # Estimate roughness over the region
         raster_values = self._roughness_over_tile(
             dim_x=self._dem.x.data,
             dim_y=self._dem.y.data,
-            tile_points=tile_array,
+            tile_points=region_points,
             xy_ground=self._dem.z.data.flatten(),
             options=options,
             output_mask=output_mask.values,
@@ -3651,6 +3641,37 @@ def read_file_with_pdal(
     pdal.Pipeline
         Executed PDAL pipeline. Point arrays are available on its ``arrays``
         attribute, which may be an empty list when no points survive filtering.
+        All point dimensions are retained. DEM and roughness loading instead
+        use :func:`load_tiles_in_chunk` for dimension-restricted streaming.
+
+    Notes
+    -----
+    This eager helper is not called elsewhere within this module. It remains
+    available for external callers and as an eager reference in tests.
+    """
+
+    pdal_pipeline = _build_lidar_pipeline(
+        lidar_file=lidar_file,
+        region_to_tile=region_to_tile,
+        crs=crs,
+        source_crs=source_crs,
+        lidar_classifications_to_keep=lidar_classifications_to_keep,
+    )
+    pdal_pipeline.execute()
+    return pdal_pipeline
+
+
+def _build_lidar_pipeline(
+    lidar_file: str | pathlib.Path,
+    region_to_tile: geopandas.GeoDataFrame | None,
+    crs: dict,
+    source_crs: dict | None = None,
+    lidar_classifications_to_keep: list[int] | None = None,
+) -> pdal.Pipeline:
+    """Build an unexecuted LAS/LAZ read, reprojection, crop, and filter pipeline.
+
+    Arguments follow :func:`read_file_with_pdal`; callers choose eager or
+    streaming execution and must validate classification values.
     """
 
     # Define instructions for loading in LiDAR
@@ -3694,10 +3715,7 @@ def read_file_with_pdal(
             }
         )
 
-    # Load in LiDAR and perform operations
-    pdal_pipeline = pdal.Pipeline(json.dumps(pdal_pipeline_instructions))
-    pdal_pipeline.execute()
-    return pdal_pipeline
+    return pdal.Pipeline(json.dumps(pdal_pipeline_instructions))
 
 
 def _validate_query_shape(xy_out):
@@ -4315,7 +4333,9 @@ def load_tiles_in_chunk(
     crs: dict,
     lidar_classifications_to_keep: list[int] | None = None,
 ):
-    """Read, reproject, and optionally crop LiDAR tiles for a raster chunk.
+    """Stream, reproject, and optionally crop LiDAR tiles for a raster chunk.
+
+    Also used for single-file DEM and roughness loading without raster chunking.
 
     Parameters
     ----------
@@ -4332,21 +4352,33 @@ def load_tiles_in_chunk(
     lidar_classifications_to_keep
         Optional LAS classifications to retain before concatenating files, as
         integers between 0 and 255. The caller must validate these values.
-        None keeps all points; an empty list keeps none.
+        None keeps all points with only ``X``, ``Y``, and ``Z`` dimensions.
+        When classifications are supplied, ``Classification`` is also retained
+        for PDAL's filter. An empty list keeps no points.
 
     Returns
     -------
     numpy.ndarray or list
-        Concatenated structured point array, or an empty list if no file was
-        read or PDAL returned no point views.
+        Structured point array in input-file and streamed-point order, or an
+        empty list if no file was read or no points survived filtering.
+        A single nonempty batch is returned without copying; multiple batches
+        are concatenated once after all PDAL readers have been released.
+
+    Notes
+    -----
+    PDAL processes at most 100,000 input points per streaming batch, with no
+    prefetch. Retained batches are still accumulated for interpolation. This
+    bounds PDAL's point-table memory, not the complete output array, and does
+    not avoid decoding ordinary LAZ files in full.
     """
 
     logger.debug(f"Reading all {len(lidar_files)} files in chunk.")
 
-    # Initialise LiDAR points
     lidar_points = []
+    allowed_dims = ["X", "Y", "Z"]
+    if lidar_classifications_to_keep is not None:
+        allowed_dims.append("Classification")
 
-    # Cycle through each file loading it in an adding it to a numpy array
     if (
         chunk_region_to_tile is None
         or len(chunk_region_to_tile) > 0
@@ -4355,20 +4387,28 @@ def load_tiles_in_chunk(
         for lidar_file in lidar_files:
             logger.debug(f"Loading in file {lidar_file}")
 
-            # read in the LiDAR file
-            pdal_pipeline = read_file_with_pdal(
+            pdal_pipeline = _build_lidar_pipeline(
                 lidar_file=lidar_file,
                 region_to_tile=chunk_region_to_tile,
                 source_crs=source_crs,
                 crs=crs,
                 lidar_classifications_to_keep=lidar_classifications_to_keep,
             )
-            arrays = pdal_pipeline.arrays
-            if not arrays:
+            batch_count = len(lidar_points)
+            try:
+                for points in pdal_pipeline.iterator(
+                    chunk_size=100_000, prefetch=0, allowed_dims=allowed_dims
+                ):
+                    if len(points) > 0:
+                        lidar_points.append(points)
+            finally:
+                del pdal_pipeline
+            if len(lidar_points) == batch_count:
                 logger.debug(f"No LiDAR points remain after filtering {lidar_file}.")
-            lidar_points.extend(arrays)
-    if len(lidar_points) > 0:
-        lidar_points = numpy.concatenate(lidar_points)
+    if len(lidar_points) == 1:
+        return lidar_points[0]
+    if len(lidar_points) > 1:
+        return numpy.concatenate(lidar_points)
     return lidar_points
 
 
