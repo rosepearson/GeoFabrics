@@ -16,6 +16,12 @@ A peer-reviewed journal article of the package and methodogy can be found at: [h
 OpenStreetMap downloads retry transient Overpass failures up to three times, with
 short increasing delays. Persistent failures are reported with their underlying error.
 
+Chunked LiDAR reads use a rectangular search-radius halo around each chunk,
+avoiding the loss of valid neighbours at approximated rounded corners.
+Interpolation still uses the configured circular search radius, and catchment
+clipping is unchanged. This corrects a source of chunk-size-dependent elevations
+and roughness, so affected boundary cells may differ from earlier outputs.
+
 LiDAR loading for DEM and roughness generation streams through PDAL in batches of
 100,000 input points, retaining only coordinates and classification. Readers are
 released before the retained batches are concatenated, and a single batch needs

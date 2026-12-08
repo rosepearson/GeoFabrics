@@ -12,7 +12,7 @@ import geopandas
 import numpy
 import pytest
 import xarray
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
 from geofabrics import dem
 
@@ -43,6 +43,106 @@ def options():
         "k_nearest_neighbours": 3,
         "use_edge": False,
     }
+
+
+@pytest.mark.parametrize("corner", [(1, 1), (-1, 1), (-1, -1), (1, -1)])
+def test_chunk_corner_neighbours_match_unchunked_interpolation(
+    tmp_path, options, corner
+):
+    resolution = 32
+    radius = resolution / numpy.sqrt(2)
+    crs = {"horizontal": 2193, "vertical": 7839}
+    x = 1600000 + numpy.arange(100, dtype=numpy.float32) * resolution
+    y = 5200000 + numpy.arange(100, dtype=numpy.float32) * resolution
+    ix, iy = (49 if sign > 0 else 50 for sign in corner)
+    query = numpy.array([[x[ix], y[iy]]], dtype=float)
+    angle = numpy.pi / 64
+    offsets = numpy.array(
+        [
+            [0, 0],
+            [radius * 0.9995 * numpy.cos(angle), radius * 0.9995 * numpy.sin(angle)],
+            [radius * 0.95, radius * 0.95],
+        ]
+    )
+    coordinates = numpy.round(query + offsets * corner, 3)
+    cloud = numpy.empty(
+        3, dtype=[("X", float), ("Y", float), ("Z", float), ("Classification", "u1")]
+    )
+    cloud["X"], cloud["Y"] = coordinates.T
+    cloud["Z"] = [10, 30, 1000]
+    cloud["Classification"] = 2
+    path = tmp_path / "corner.laz"
+    pdal.Pipeline(
+        json.dumps(
+            [
+                {
+                    "type": "writers.las",
+                    "filename": str(path),
+                    "a_srs": "EPSG:2193+7839",
+                    "compression": "laszip",
+                    "scale_x": 0.001,
+                    "scale_y": 0.001,
+                    "scale_z": 0.001,
+                    "offset_x": 1600000,
+                    "offset_y": 5200000,
+                }
+            ]
+        ),
+        [cloud],
+    ).execute()
+    options["radius"] = radius
+    full = dem.load_tiles_in_chunk([path], crs, None, crs, [2])
+    expected_z = dem.elevation_from_points(full, query, options)
+    expected_zo = dem.roughness_from_points(full, query, [0], options)
+    numpy.testing.assert_array_equal(expected_z, [20])
+    numpy.testing.assert_array_equal(expected_zo, [5])
+    instance = object.__new__(dem.HydrologicallyConditionedDem)
+    instance._raw_dem = None
+    instance._dem = None
+    instance.catchment_geometry = SimpleNamespace(resolution=resolution, crs=crs)
+    region = geopandas.GeoDataFrame(
+        geometry=[box(1599900, 5199900, 1604000, 5204000)], crs=2193
+    )
+
+    for chunk_size in (1, 50, 100):
+        start_x, start_y = ix // chunk_size * chunk_size, iy // chunk_size * chunk_size
+        crop = instance._define_chunk_region(
+            region,
+            x[start_x : start_x + chunk_size],
+            y[start_y : start_y + chunk_size],
+            radius,
+        )
+        cropped = dem.load_tiles_in_chunk([path], crs, crop, crs, [2])
+
+        numpy.testing.assert_array_equal(
+            dem.elevation_from_points(cropped, query, options), expected_z
+        )
+        numpy.testing.assert_array_equal(
+            dem.roughness_from_points(cropped, query, [0], options), expected_zo
+        )
+
+
+@pytest.mark.parametrize("radius", [0, 32 / numpy.sqrt(2)])
+def test_chunk_region_preserves_roi_holes_and_exclusions(radius):
+    instance = object.__new__(dem.HydrologicallyConditionedDem)
+    instance._raw_dem = None
+    instance._dem = None
+    instance.catchment_geometry = SimpleNamespace(
+        resolution=32, crs={"horizontal": 2193}
+    )
+    region = geopandas.GeoDataFrame(
+        geometry=[box(0, 0, 3200, 3200).difference(box(1000, 1000, 2000, 2000))],
+        crs=2193,
+    )
+
+    crop = instance._define_chunk_region(
+        region, numpy.arange(100) * 32, numpy.arange(100) * 32, radius
+    )
+
+    assert crop.crs == region.crs
+    assert crop.contains(Point(100, 100)).all()
+    assert not crop.contains(Point(1500, 1500)).any()
+    assert not crop.contains(Point(-1000, 100)).any()
 
 
 @pytest.mark.parametrize("method", ["mean", "idw", "linear", "rbf", "count"])

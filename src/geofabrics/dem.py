@@ -646,18 +646,20 @@ class DemBase(abc.ABC):
         dim_y: numpy.ndarray,
         radius: float,
     ):
-        """Define the region to rasterise within a single chunk."""
-        # Define the region to tile
+        """Define a chunk crop with a conservative rectangular radius halo.
+
+        Rounded buffer corners can exclude neighbours inside the search radius.
+        The final circular distance check remains in the interpolation query.
+        """
+        radius = float(radius)
         chunk_geometry = geopandas.GeoDataFrame(
             {
                 "geometry": [
-                    shapely.geometry.Polygon(
-                        [
-                            (dim_x.min(), dim_y.min()),
-                            (dim_x.max(), dim_y.min()),
-                            (dim_x.max(), dim_y.max()),
-                            (dim_x.min(), dim_y.max()),
-                        ]
+                    shapely.geometry.box(
+                        float(dim_x.min()) - radius,
+                        float(dim_y.min()) - radius,
+                        float(dim_x.max()) + radius,
+                        float(dim_y.max()) + radius,
                     )
                 ]
             },
@@ -668,7 +670,7 @@ class DemBase(abc.ABC):
         if region_to_rasterise.area.sum() > 0:
             chunk_region_to_tile = geopandas.GeoDataFrame(
                 geometry=region_to_rasterise.buffer(radius).clip(
-                    chunk_geometry.buffer(radius), keep_geom_type=True
+                    chunk_geometry, keep_geom_type=True
                 )
             )
         else:
