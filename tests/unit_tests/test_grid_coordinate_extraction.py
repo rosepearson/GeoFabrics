@@ -13,6 +13,70 @@ from shapely.geometry import Point, box
 from geofabrics import dem, geometry
 
 
+@pytest.mark.parametrize("invert", [False, True])
+@pytest.mark.parametrize(
+    "lazy,chunk_size,nodata",
+    [
+        (False, None, None),
+        (True, 3, None),
+        (False, 3, "finite"),
+        (True, None, "encoded"),
+        (True, 3, "nan"),
+    ],
+)
+def test_clip_mask_preserves_clipping_and_metadata(lazy, chunk_size, nodata, invert):
+    values = numpy.arange(56, dtype=numpy.float32).reshape(7, 8)
+    values[2, 2] = numpy.nan
+    data = dask.array.from_array(values, chunks=(3, 3)) if lazy else values
+    raster = xarray.DataArray(
+        data,
+        dims=("y", "x"),
+        coords={"x": numpy.arange(8) * 2.5, "y": numpy.arange(6, -1, -1) * 2.5},
+        attrs={"long_name": "elevation"},
+        name="z",
+    ).rio.write_crs(2193)
+    if nodata == "finite":
+        raster = raster.rio.write_nodata(-9999)
+    elif nodata == "encoded":
+        raster = raster.rio.write_nodata(-9999, encoded=True)
+    elif nodata == "nan":
+        raster = raster.rio.write_nodata(numpy.nan)
+    if lazy:
+        raster = raster.isel(x=slice(None, None, -1), y=slice(None, None, -1))
+    raster.x.attrs["custom"] = "retained coordinate metadata"
+    original = raster.copy(deep=True)
+    region = [box(1.25, 1.25, 16.25, 13.75).difference(box(4, 4, 9, 9))]
+    expected = (
+        xarray.ones_like(raster, dtype=numpy.float16)
+        .compute()
+        .rio.clip(region, drop=False, invert=invert)
+        .notnull()
+    )
+
+    actual = dem.clip_mask(raster, region, chunk_size, invert=invert)
+
+    xarray.testing.assert_identical(actual.compute(), expected)
+    xarray.testing.assert_identical(raster, original)
+    assert actual.encoding == expected.encoding
+    assert actual.rio.crs == expected.rio.crs
+    assert actual.rio.transform() == expected.rio.transform()
+    assert actual.chunks == (
+        None if chunk_size is None else expected.chunk(chunk_size).chunks
+    )
+
+
+def test_chunk_mask_snapshots_noncontiguous_input():
+    source = numpy.arange(80).reshape(8, 10) % 3 == 0
+    view = source[::-1, ::2]
+    expected = view.copy()
+
+    actual = dem.chunk_mask(view, 3)
+    source[:] = ~source
+
+    numpy.testing.assert_array_equal(actual.compute(), expected)
+    assert actual.chunks == ((3, 3, 2), (3, 2))
+
+
 @pytest.mark.parametrize(
     "mask",
     [
@@ -72,9 +136,16 @@ def test_coarse_dem_points_match_meshgrid(set_foreshore):
 
 @pytest.mark.parametrize("lazy", [False, True])
 @pytest.mark.parametrize("resolution", [1, 2])
-def test_offshore_edge_points_match_meshgrid(monkeypatch, lazy, resolution):
-    values = numpy.arange(36, dtype=float).reshape(6, 6)
+@pytest.mark.parametrize("all_missing", [False, True])
+@pytest.mark.parametrize("dtype", [numpy.float32, numpy.float64])
+@pytest.mark.parametrize("region", [box(-1, -1, 6, 6), box(0.5, 0.5, 4.5, 4.5)])
+def test_offshore_edge_points_match_meshgrid(
+    lazy, resolution, all_missing, dtype, region
+):
+    values = (numpy.arange(36, dtype=dtype).reshape(6, 6) / 3) + 0.123456
     values[2, 2] = numpy.nan
+    if all_missing:
+        values[:] = numpy.nan
     data = dask.array.from_array(values, chunks=(3, 3)) if lazy else values
     raw = xarray.Dataset(
         {"z": (("y", "x"), data)},
@@ -83,28 +154,27 @@ def test_offshore_edge_points_match_meshgrid(monkeypatch, lazy, resolution):
     geometry = SimpleNamespace(
         resolution=1,
         crs={"horizontal": 2193},
-        foreshore_and_offshore=geopandas.GeoDataFrame(
-            geometry=[box(-1, -1, 6, 6)], crs=2193
-        ),
+        foreshore_and_offshore=geopandas.GeoDataFrame(geometry=[region], crs=2193),
     )
     instance = object.__new__(dem.HydrologicallyConditionedDem)
     instance.catchment_geometry = geometry
-    instance.chunk_size = None
+    instance.chunk_size = 3
     instance._raw_dem = raw
     instance._dem = None
-    monkeypatch.setattr(
-        dem,
-        "clip_mask",
-        lambda arr, geometry, chunk_size: xarray.ones_like(arr, dtype=bool),
+    region = geometry.foreshore_and_offshore.geometry
+    mask = (
+        xarray.ones_like(raw.z, dtype=numpy.float16)
+        .compute()
+        .rio.clip(region, drop=False)
+        .notnull()
+        .where(raw.z.notnull().values, False)
     )
-
-    mask = raw.z.notnull()
     eroded = scipy.ndimage.binary_erosion(
         mask.data, structure=numpy.ones((3, 3), dtype=bool)
     )
     edge_mask = mask & ~eroded
     edge_dem = raw.z.where(edge_mask)
-    if resolution > 1:
+    if resolution > 1 and not all_missing:
         x = numpy.arange(
             numpy.ceil(edge_dem.x.min() / resolution) * resolution,
             numpy.ceil(edge_dem.x.max() / resolution) * resolution,
@@ -123,14 +193,18 @@ def test_offshore_edge_points_match_meshgrid(monkeypatch, lazy, resolution):
     valid = edge_dem.notnull().values
     grid_x, grid_y = numpy.meshgrid(edge_dem.x, edge_dem.y)
 
+    original = raw.copy(deep=True)
     points = instance._resample_foreshore_offshore_edge(resolution)
     numpy.testing.assert_array_equal(points["X"], grid_x[valid])
     numpy.testing.assert_array_equal(points["Y"], grid_y[valid])
-    numpy.testing.assert_array_equal(points["Z"], edge_dem.values[valid])
+    numpy.testing.assert_array_equal(
+        points["Z"], edge_dem.values[valid].astype(dem.geometry.RASTER_TYPE)
+    )
     if resolution == 1:
         numpy.testing.assert_array_equal(
             instance._sample_foreshore_offshore_edge(), points
         )
+    xarray.testing.assert_identical(raw, original)
 
 
 @pytest.mark.parametrize("lazy", [False, True])

@@ -57,17 +57,9 @@ def chunk_mask(mask, chunk_size):
     dask.array.Array
         Chunked mask with the same shape and values as ``mask``.
     """
-    arrs = []
-    for i in range(0, mask.shape[0], chunk_size):
-        sub_arrs = []
-        for j in range(0, mask.shape[1], chunk_size):
-            chunk = dask.array.from_array(
-                mask[i : i + chunk_size, j : j + chunk_size].copy()
-            )
-            sub_arrs.append(chunk)
-        arrs.append(sub_arrs)
-    mask = dask.array.block(arrs)
-    return mask
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    return dask.array.from_array(mask, chunks=(chunk_size, chunk_size))
 
 
 def clip_mask(arr, geometry, chunk_size, invert=False):
@@ -90,13 +82,20 @@ def clip_mask(arr, geometry, chunk_size, invert=False):
     xarray.DataArray
         Boolean mask with the same grid as ``arr``. The mask reflects the
         geometry, not missing values in ``arr``.
+
+    Notes
+    -----
+    The constant raster passed to clipping is a broadcast view, avoiding a
+    full floating-point fill array. Clipping and NoData handling are unchanged.
     """
-    mask = (
-        xarray.ones_like(arr, dtype=numpy.float16)
-        .compute()
-        .rio.clip(geometry, drop=False, invert=invert)
-        .notnull()
+    constant = xarray.DataArray(
+        numpy.broadcast_to(numpy.float16(1), arr.shape),
+        dims=arr.dims,
+        coords=arr.coords,
+        attrs=arr.attrs,
+        name=arr.name,
     )
+    mask = constant.rio.clip(geometry, drop=False, invert=invert).notnull()
     if chunk_size is not None:
         mask.data = chunk_mask(mask.data, chunk_size)
     return mask
@@ -838,9 +837,24 @@ class HydrologicallyConditionedDem(DemBase):
         # Last as otherwise errors when merging (clipping resets defaults)
         return self._dem
 
+    def _foreshore_offshore_edge_mask(self) -> xarray.DataArray:
+        """Find valid offshore-edge cells, reusing in-memory boolean buffers."""
+        mask = clip_mask(
+            self._raw_dem.z,
+            self.catchment_geometry.foreshore_and_offshore.geometry,
+            chunk_size=None,
+        ).load()
+        values = mask.values
+        numpy.logical_and(values, self._raw_dem.z.notnull().values, out=values)
+        eroded = scipy.ndimage.binary_erosion(
+            values, structure=numpy.ones((3, 3), dtype=bool)
+        )
+        numpy.logical_not(eroded, out=eroded)
+        numpy.logical_and(values, eroded, out=values)
+        return mask
+
     def _resample_foreshore_offshore_edge(self, resolution) -> numpy.ndarray:
-        """Return the pixel values of the offshore edge to be used for offshore
-        interpolation"""
+        """Return offshore-edge samples, downsampling only when requested."""
 
         assert resolution >= self.catchment_geometry.resolution, (
             "_resample_foreshore_offshore_edge only supports downsampling"
@@ -848,19 +862,10 @@ class HydrologicallyConditionedDem(DemBase):
             "must be equal to or larger than the catchment resolution of "
             f" {self.catchment_geometry.resolution}"
         )
+        if resolution == self.catchment_geometry.resolution:
+            return self._sample_foreshore_offshore_edge()
 
-        # Create mask defining the offshore & foreshore data edge
-        mask = clip_mask(
-            self._raw_dem.z,
-            self.catchment_geometry.foreshore_and_offshore.geometry,
-            self.chunk_size,
-        )
-        mask = mask.where(self._raw_dem.z.notnull().values, False)
-        # keep only the edges
-        eroded = scipy.ndimage.binary_erosion(
-            mask.data, structure=numpy.ones((3, 3), dtype=bool)
-        )
-        mask = mask & ~eroded
+        mask = self._foreshore_offshore_edge_mask()
         if not mask.any():
             # No offshore edge. Return an empty array.
             edge_points = numpy.empty(
@@ -876,24 +881,23 @@ class HydrologicallyConditionedDem(DemBase):
         # Otherwise clip to mask and extract non-nan values
         edge_dem = self._raw_dem.z.where(mask)
 
-        # In case of downsampling - Align to the resolution (not the BBox).
-        if resolution > self.catchment_geometry.resolution:
-            x = numpy.arange(
-                numpy.ceil(edge_dem.x.min() / resolution) * resolution,
-                numpy.ceil(edge_dem.x.max() / resolution) * resolution,
-                resolution,
-            )
-            y = numpy.arange(
-                numpy.ceil(edge_dem.y.max() / resolution) * resolution,
-                numpy.ceil(edge_dem.y.min() / resolution) * resolution,
-                -resolution,
-            )
-            edge_dem = edge_dem.interp(x=x, y=y, method="nearest")
-            edge_geometry = self._extents_from_mask(
-                mask=mask.values,
-                transform=mask.rio.transform(),
-            )
-            edge_dem = edge_dem.rio.clip(edge_geometry.geometry)  # Reclip to inbounds
+        # Align to the resolution, not the bounding box.
+        x = numpy.arange(
+            numpy.ceil(edge_dem.x.min() / resolution) * resolution,
+            numpy.ceil(edge_dem.x.max() / resolution) * resolution,
+            resolution,
+        )
+        y = numpy.arange(
+            numpy.ceil(edge_dem.y.max() / resolution) * resolution,
+            numpy.ceil(edge_dem.y.min() / resolution) * resolution,
+            -resolution,
+        )
+        edge_dem = edge_dem.interp(x=x, y=y, method="nearest")
+        edge_geometry = self._extents_from_mask(
+            mask=mask.values,
+            transform=mask.rio.transform(),
+        )
+        edge_dem = edge_dem.rio.clip(edge_geometry.geometry)  # Reclip to inbounds
         mask = edge_dem.notnull().values
         edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
 
@@ -914,19 +918,8 @@ class HydrologicallyConditionedDem(DemBase):
 
     def _sample_foreshore_offshore_edge(self) -> numpy.ndarray:
         """Return the pixel values of the offshore edge to be used for offshore
-        interpolation"""
-        # Create mask defining the offshore & foreshore data edge
-        mask = clip_mask(
-            self._raw_dem.z,
-            self.catchment_geometry.foreshore_and_offshore.geometry,
-            self.chunk_size,
-        )
-        mask = mask.where(self._raw_dem.z.notnull().values, False)
-        # keep only the edges
-        eroded = scipy.ndimage.binary_erosion(
-            mask.data, structure=numpy.ones((3, 3), dtype=bool)
-        )
-        mask = mask & ~eroded
+        interpolation without constructing a masked elevation raster."""
+        mask = self._foreshore_offshore_edge_mask().values
         if not mask.any():
             # No offshore edge. Return an empty array.
             edge_points = numpy.empty(
@@ -938,10 +931,9 @@ class HydrologicallyConditionedDem(DemBase):
                 ],
             )
             return edge_points
-        # Otherwise clip to mask and extract non-nan values
-        edge_dem = self._raw_dem.z.where(mask)
-        mask = edge_dem.notnull().values
-        edge_x, edge_y = _masked_grid_coordinates(edge_dem.x, edge_dem.y, mask)
+        edge_x, edge_y = _masked_grid_coordinates(
+            self._raw_dem.x, self._raw_dem.y, mask
+        )
 
         edge_points = numpy.empty(
             [mask.sum().sum()],
@@ -954,7 +946,7 @@ class HydrologicallyConditionedDem(DemBase):
 
         edge_points["X"] = edge_x
         edge_points["Y"] = edge_y
-        edge_points["Z"] = edge_dem.values[mask]
+        edge_points["Z"] = self._raw_dem.z.data[mask]
 
         return edge_points
 

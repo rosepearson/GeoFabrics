@@ -31,6 +31,12 @@ This requires PDAL Python bindings 3.5.0 or newer (`python-pdal` on conda-forge,
 `pdal` on PyPI). The general-purpose `read_file_with_pdal` reader remains eager
 and retains all dimensions.
 
+Geometry masks use a broadcast constant rather than a full floating-point fill
+raster, retaining the existing clipping and NoData behaviour. Ocean-edge sampling
+reuses Boolean mask buffers and extracts retained elevations directly when no
+downsampling is needed, avoiding a full masked elevation raster. Raster
+save/reload checkpoints are unchanged.
+
 ## Documentation
 ### Wiki
 For detailed instructions on installation, usage, and testing please check out the repo [wiki](https://github.com/rosepearson/GeoFabrics/wiki).
