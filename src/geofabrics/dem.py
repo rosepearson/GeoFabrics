@@ -2749,6 +2749,94 @@ class RawDem(LidarBase):
         return dem
 
 
+def _patch_axis_window(axis, query):
+    """Include the original linear interpolation neighbours around a query range."""
+    ascending = axis[0] < axis[-1]
+    ordered = axis if ascending else axis[::-1]
+    start = max(0, numpy.searchsorted(ordered, query.min(), side="left") - 1)
+    stop = min(len(axis), numpy.searchsorted(ordered, query.max(), side="right") + 1)
+    return (
+        slice(start, stop) if ascending else slice(len(axis) - stop, len(axis) - start)
+    )
+
+
+def _interpolate_patch_window(
+    patch_path, crs, geometry, source_x, source_y, target_x, target_y, selected
+):
+    """Read, clip and interpolate only the source window needed by selected cells."""
+    result = numpy.full(selected.shape, numpy.nan, dtype=numpy.float64)
+    rows, columns = numpy.nonzero(selected)
+    query_x = target_x[columns]
+    query_y = target_y[rows]
+    with rioxarray.rioxarray.open_rasterio(
+        patch_path, masked=True, chunks=None
+    ) as source:
+        window = source.squeeze("band", drop=True).rio.write_crs(crs)
+        window = window.sel(
+            x=slice(source_x[0], source_x[-1]),
+            y=slice(source_y[0], source_y[-1]),
+        )
+        values = window.where(clip_mask(window, geometry, None)).values
+    interpolator = scipy.interpolate.RegularGridInterpolator(
+        (source_y, source_x),
+        values,
+        bounds_error=False,
+        fill_value=numpy.nan,
+        method="linear",
+    )
+    result[rows, columns] = interpolator(numpy.column_stack((query_y, query_x)))
+    return result
+
+
+def _interpolate_patch_gaps(
+    patch_path, patch, target, eligible, geometry, crs, chunk_size
+):
+    """Build bounded source-read tasks for target chunks containing eligible gaps."""
+    source_x = patch.x.values
+    source_y = patch.y.values
+    target_x = target.x.values
+    target_y = target.y.values
+    mask = eligible.values
+    min_x, max_x = source_x.min(), source_x.max()
+    min_y, max_y = source_y.min(), source_y.max()
+    delayed_geometry = dask.delayed(geometry)
+    blocks = []
+    for y_start in range(0, len(target_y), chunk_size):
+        y = target_y[y_start : y_start + chunk_size]
+        row = []
+        for x_start in range(0, len(target_x), chunk_size):
+            x = target_x[x_start : x_start + chunk_size]
+            selected = mask[
+                y_start : y_start + len(y), x_start : x_start + len(x)
+            ].copy()
+            selected &= (
+                (y[:, None] >= min_y)
+                & (y[:, None] <= max_y)
+                & (x[None, :] >= min_x)
+                & (x[None, :] <= max_x)
+            )
+            if selected.any():
+                indices_y, indices_x = numpy.nonzero(selected)
+                source_x_slice = _patch_axis_window(source_x, x[indices_x])
+                source_y_slice = _patch_axis_window(source_y, y[indices_y])
+                task = dask.delayed(_interpolate_patch_window)(
+                    patch_path,
+                    crs,
+                    delayed_geometry,
+                    source_x[source_x_slice],
+                    source_y[source_y_slice],
+                    x,
+                    y,
+                    selected,
+                )
+                block = dask.array.from_delayed(task, shape=selected.shape, dtype=float)
+            else:
+                block = dask.array.full(selected.shape, numpy.nan, dtype=float)
+            row.append(block)
+        blocks.append(row)
+    return dask.array.block(blocks)
+
+
 class PatchDem(LidarBase):
     """A class to manage the addition of a DEM to the foreground or background
     of a preexisting DEM.
@@ -2851,27 +2939,32 @@ class PatchDem(LidarBase):
             roi = self.catchment_geometry.land_and_foreshore
         else:
             roi = self.catchment_geometry.catchment
-        try:  # Use try catch as otherwise crash if patch does not overlap roi
-            buffered_roi = roi.buffer(patch_resolution)
+        buffered_roi = roi.buffer(patch_resolution)
+        try: # Use try catch as otherwise crash if patch does not overlap roi
             patch = patch.rio.clip_box(*tuple(buffered_roi.total_bounds))
-            patch = patch.where(
-                clip_mask(patch, buffered_roi.geometry, self.chunk_size)
-            )
-        except (  # If exception skip and proceed to the next patch
+        except (
             rioxarray.exceptions.NoDataInBounds,
-            ValueError,
             rioxarray.exceptions.OneDimensionalRaster,
         ) as caught_exception:
             self.logger.warning(
-                f"NoDataInDounds in PatchDem.add_patchs. Will skip {patch_path}."
+                f"Unable to clip patch. Will skip {patch_path}. "
                 f"Exception: {caught_exception}."
             )
             return False
-        patch_bounds = geopandas.GeoDataFrame(
-            geometry=[shapely.geometry.box(*patch.rio.bounds())],
-            crs=self.catchment_geometry.crs["horizontal"],
+        aligned = (
+            all(patch.x.isin(self._dem.x))
+            and all(patch.y.isin(self._dem.y))
+            and patch_resolution == self.catchment_geometry.resolution
+        )
+        chunked = (
+            self.chunk_size is not None
+            and max(len(self._dem.x), len(self._dem.y)) > self.chunk_size
         )
         if not self.patch_on_top:
+            patch_bounds = geopandas.GeoDataFrame(
+                geometry=[shapely.geometry.box(*patch.rio.bounds())],
+                crs=self.catchment_geometry.crs["horizontal"],
+            )
             # patch DEM data where there's no LiDAR updating the extents
             no_values_mask = self.no_values_mask & clip_mask(
                 self._dem.z, patch_bounds.geometry, self.chunk_size
@@ -2884,38 +2977,48 @@ class PatchDem(LidarBase):
         self.logger.info(f"\t\tAdd data from coarse DEM: {patch_path.name}")
 
         # Check if same resolution
-        if (
-            all(patch.x.isin(self._dem.x))
-            and all(patch.y.isin(self._dem.y))
-            and patch_resolution == self.catchment_geometry.resolution
-        ):
+        if aligned:
             self.logger.info("\t\t\tGrid aligned so do a straight reindex")
+            patch = patch.where(
+                clip_mask(patch, buffered_roi.geometry, self.chunk_size)
+            )
             patch = patch.reindex_like(self._dem, fill_value=numpy.nan)
-        elif (
-            self.chunk_size is not None
-            and max(len(self._dem.x), len(self._dem.y)) > self.chunk_size
-        ):  # Expect xarray dims (y, x), not (x, y) as default for rioxarray
+        elif chunked:  
+            # Expect xarray dims (y, x), not (x, y) as default for rioxarray
             self.logger.info(
                 "\t\t\tInterpolate with dask parallelisation at chunk size"
             )
-            interpolator = scipy.interpolate.RegularGridInterpolator(
-                (patch.y.values, patch.x.values),
-                patch.values,
-                bounds_error=False,
-                fill_value=numpy.nan,
-                method="linear",
-            )
+            if self.patch_on_top:
+                patch = patch.where(
+                    clip_mask(patch, buffered_roi.geometry, self.chunk_size)
+                )
+                interpolator = scipy.interpolate.RegularGridInterpolator(
+                    (patch.y.values, patch.x.values),
+                    patch.values,
+                    bounds_error=False,
+                    fill_value=numpy.nan,
+                    method="linear",
+                )
 
-            def dask_interpolation(y, x):
-                yx_array = numpy.stack(numpy.meshgrid(y, x, indexing="ij"), axis=-1)
-                return interpolator(yx_array)
+                def dask_interpolation(y, x):
+                    yx_array = numpy.stack(numpy.meshgrid(y, x, indexing="ij"), axis=-1)
+                    return interpolator(yx_array)
 
-            # Explicitly redefine x & y
-            x = dask.array.from_array(self._dem.x.values, chunks=self.chunk_size)
-            y = dask.array.from_array(self._dem.y.values, chunks=self.chunk_size)
-            patch_interp = dask.array.blockwise(
-                dask_interpolation, "ij", y, "i", x, "j"
-            )
+                x = dask.array.from_array(self._dem.x.values, chunks=self.chunk_size)
+                y = dask.array.from_array(self._dem.y.values, chunks=self.chunk_size)
+                patch_interp = dask.array.blockwise(
+                    dask_interpolation, "ij", y, "i", x, "j"
+                )
+            else:
+                patch_interp = _interpolate_patch_gaps(
+                    pathlib.Path(patch_path).resolve(),
+                    patch,
+                    self._dem,
+                    no_values_mask,
+                    buffered_roi.geometry,
+                    self.catchment_geometry.crs["horizontal"],
+                    self.chunk_size,
+                )
             patch = xarray.DataArray(
                 patch_interp,
                 dims=("y", "x"),
@@ -2924,6 +3027,9 @@ class PatchDem(LidarBase):
             patch.rio.write_transform(inplace=True)
         else:  # No chunking use built in method
             self.logger.info("\t\t\tInterpolate using built-in method")
+            patch = patch.where(
+                clip_mask(patch, buffered_roi.geometry, self.chunk_size)
+            )
             patch = patch.interp(x=self._dem.x, y=self._dem.y, method="linear")
         patch.rio.write_crs(self.catchment_geometry.crs["horizontal"], inplace=True)
         patch.rio.write_nodata(numpy.nan, encoded=True, inplace=True)

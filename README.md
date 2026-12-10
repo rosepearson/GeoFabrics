@@ -37,6 +37,14 @@ reuses Boolean mask buffers and extracts retained elevations directly when no
 downsampling is needed, avoiding a full masked elevation raster. Raster
 save/reload checkpoints are unchanged.
 
+For chunked coarse-DEM gap filling, interpolation reads bounded source windows
+only for target chunks with eligible gaps and evaluates only those gap cells.
+The existing linear interpolation, geometry clipping and gap buffer are retained.
+Aligned grids, unchunked interpolation and patches placed on top use their
+existing paths. Patches with no data in the requested bounding box or a
+one-dimensional clipped result are skipped with a warning; other clipping and
+masking errors are reported.
+
 ## Documentation
 ### Wiki
 For detailed instructions on installation, usage, and testing please check out the repo [wiki](https://github.com/rosepearson/GeoFabrics/wiki).
