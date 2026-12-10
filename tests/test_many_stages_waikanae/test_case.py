@@ -21,6 +21,7 @@ from geofabrics import runner
 from tests import base_test
 
 
+@pytest.mark.live_osm
 @pytest.mark.skipif(sys.platform != "linux", reason="Skip test if not linux")
 class Test(base_test.Test):
     """A class to test the basic river bathymetry estimation functionality

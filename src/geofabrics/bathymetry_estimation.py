@@ -51,6 +51,11 @@ def node_centred_reach_cross_section(
     sampled_channel
         The sampled channel defined as a single polyline. Any branches described
         separately.
+
+    Raises
+    ------
+    ValueError
+        If ``sampled_channel`` does not contain exactly one geometry.
     """
 
     cross_sections_dict = {
@@ -62,12 +67,7 @@ def node_centred_reach_cross_section(
         "mid_y": [],
     }
 
-    assert len(sampled_channel) == 1, (
-        "Expect only one polyline "
-        f"geometry per channel. Instead got {len(sampled_channel)}"
-    )
-
-    x_array, y_array = sampled_channel.iloc[0].geometry.xy
+    x_array, y_array = sampled_channel.geometry.item().xy
     for i in range(len(x_array)):
         # calculate slope along segment
         if i == 0:
@@ -828,7 +828,7 @@ class InterpolateMeasuredElevations:
         number_samples
             The number of samples along each cross section."""
 
-        intersection_points = cross_sections.intersection(self.thalweg.iloc[0].geometry)
+        intersection_points = cross_sections.intersection(self.thalweg.geometry.item())
 
         # Calculate the normalised thalweg location at each measured section
         def calculate_normalised_thalweg_location(thalweg_point, geometry):
@@ -1024,12 +1024,13 @@ class InterpolateMeasuredElevations:
                 row.interpolate(normalised_sample_locations, normalized=True)
             )
         )
+        thalweg = self.thalweg.geometry.item()
 
         # Calculate the maximum required cross section with
         max_bank_width = max_bank_width_multiplier * numpy.max(
             [
                 self.riverbanks.distance(shapely.geometry.Point(point)).max()
-                for point in self.thalweg.iloc[0].geometry.coords
+                for point in thalweg.coords
             ]
         )
 
@@ -1043,7 +1044,7 @@ class InterpolateMeasuredElevations:
             cross_sections.explode(index_parts=True).index.get_level_values(1) == 0
         ].reset_index(drop=True)
         # Check all intersect with the thalweg
-        if not cross_sections.explode().intersects(self.thalweg.iloc[0].geometry).all():
+        if not cross_sections.explode().intersects(thalweg).all():
             self.logger.warning(
                 "Not all cross section segments intersect the Thalweg. Dropping "
                 "those not intersecting the thalweg. Could be due to concavities "
@@ -1051,9 +1052,7 @@ class InterpolateMeasuredElevations:
                 "satisfactory."
             )
             cross_sections = cross_sections.explode(index_parts=False)[
-                cross_sections.explode(index_parts=False).intersects(
-                    self.thalweg.iloc[0].geometry
-                )
+                cross_sections.explode(index_parts=False).intersects(thalweg)
             ].reset_index(drop=True)
         return cross_sections
 
@@ -1248,6 +1247,7 @@ class ChannelCharacteristics:
         -----
         Missing DEM elevations are returned as NaN. If the central search
         window contains no valid ground elevations, ``min_z_centre`` is NaN.
+        Flattened DEM arrays are reused for all transects within this call.
         Elevations in metres.
         """
 
@@ -1278,6 +1278,10 @@ class ChannelCharacteristics:
         ).transpose()
         veg_tree = scipy.spatial.KDTree(xy_in)
 
+        if not cross_sections.empty:
+            gnd_values = self.gnd_dem.z.data.flatten()
+            veg_values = self.veg_dem.z.data.flatten()
+
         # cycle through each transect - calculate sample points then look up
         for index, row in cross_sections.iterrows():
             # Calculate xx, and yy points to sample at
@@ -1287,12 +1291,12 @@ class ChannelCharacteristics:
 
             # Sample the vegetation elevations at along the transect
             distances, indices = veg_tree.query(xy_points)
-            elevations = self.veg_dem.z.data.flatten()[indices]
+            elevations = veg_values[indices]
             cross_section_elevations["veg_elevations"].append(elevations)
 
             # Sample the ground elevations at along the transect
             distances, indices = gnd_tree.query(xy_points)
-            elevations = self.gnd_dem.z.data.flatten()[indices]
+            elevations = gnd_values[indices]
             cross_section_elevations["gnd_elevations"].append(elevations)
 
             # Find the min elevation along the middle of each cross section
@@ -2225,35 +2229,20 @@ class ChannelCharacteristics:
     def _apply_river_polygon_midpoint(
         self,
         row: pandas.core.series.Series,
-        river_polygon: geopandas.geodataframe.GeoDataFrame,
+        buffered_river_polygon: shapely.geometry.base.BaseGeometry,
     ):
-        """Generate a line for each width for visualisation.
+        """Find the river polygon intersection nearest the cross-section midpoint.
 
         Parameters
         ----------
-
-        mid_x
-            The x centre of the transect.
-        mid_x
-            The y centre of the transect.
-        nx
-            Transect normal x-component.
-        ny
-            Transect normal y-component.
-        first_bank_i
-            The index of the first bank along the transect.
-        last_bank_i
-            The index of the last bank along the transect.
+        row
+            Cross-section geometry and its estimated midpoint.
+        buffered_river_polygon
+            River polygon buffered to include the start and end cross-sections.
         """
-        intersections = row.geometry.intersection(
-            river_polygon.buffer(self.resolution / 10).iloc[0]
-        )
+        intersections = row.geometry.intersection(buffered_river_polygon)
         if isinstance(intersections, shapely.geometry.multilinestring.MultiLineString):
-            intersections = list(
-                row.geometry.intersection(
-                    river_polygon.buffer(self.resolution / 10).iloc[0]
-                ).geoms
-            )
+            intersections = list(intersections.geoms)
             min_distance_index = -1
             min_distance = row.geometry.length
             for index, intersection in enumerate(intersections):
@@ -2449,8 +2438,9 @@ class ChannelCharacteristics:
 
         # Midpoints of the river polygon - buffer slightly to ensure intersection at the
         # start and end
+        buffered_river_polygon = river_polygon.buffer(self.resolution / 10).iloc[0]
         cross_sections["river_polygon_midpoint"] = cross_sections.apply(
-            lambda row: self._apply_river_polygon_midpoint(row, river_polygon),
+            lambda row: self._apply_river_polygon_midpoint(row, buffered_river_polygon),
             axis=1,
         )
         # Optional outputs

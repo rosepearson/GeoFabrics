@@ -24,7 +24,7 @@ keywords = ["GeoFabrics", "DEM", "Roughness", "Hydrologically conditioned", "LiD
 dependencies = [
     "dask",
     "distributed",
-    "python-pdal",
+    "pdal>=3.5.0",
     "rioxarray",
     "geoapis",
     "netcdf4",
@@ -43,3 +43,8 @@ dev = ["black", "check-manifest", "python-dotenv", "pip-tools", "pytest", "pytes
 [project.urls]
 Homepage = "https://github.com/rosepearson/GeoFabrics"
 Documentation = "https://rosepearson.github.io/GeoFabrics/"
+
+[tool.pytest.ini_options]
+markers = [
+    "live_osm: integration tests that may query the live OpenStreetMap Overpass service",
+]
