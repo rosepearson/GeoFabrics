@@ -55,11 +55,11 @@ def chunk_mask(mask, chunk_size):
     Returns
     -------
     dask.array.Array
-        Chunked mask with the same shape and values as ``mask``.
+        Chunked snapshot with the same shape and values as ``mask``.
     """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    return dask.array.from_array(mask, chunks=(chunk_size, chunk_size))
+    return dask.array.from_array(mask.copy(), chunks=(chunk_size, chunk_size))
 
 
 def clip_mask(arr, geometry, chunk_size, invert=False):
@@ -2977,7 +2977,7 @@ class PatchDem(LidarBase):
         self.logger.info(f"\t\tAdd data from coarse DEM: {patch_path.name}")
 
         # Check if same resolution
-        if aligned:
+        if aligned: # Reindex is  cheap so don't check if top or bottom
             self.logger.info("\t\t\tGrid aligned so do a straight reindex")
             patch = patch.where(
                 clip_mask(patch, buffered_roi.geometry, self.chunk_size)

@@ -65,16 +65,17 @@ def test_clip_mask_preserves_clipping_and_metadata(lazy, chunk_size, nodata, inv
     )
 
 
-def test_chunk_mask_snapshots_noncontiguous_input():
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_chunk_mask_snapshots_input(noncontiguous):
     source = numpy.arange(80).reshape(8, 10) % 3 == 0
-    view = source[::-1, ::2]
+    view = source[::-1, ::2] if noncontiguous else source
     expected = view.copy()
 
     actual = dem.chunk_mask(view, 3)
     source[:] = ~source
 
     numpy.testing.assert_array_equal(actual.compute(), expected)
-    assert actual.chunks == ((3, 3, 2), (3, 2))
+    assert actual.chunks == ((3, 3, 2), (3, 2) if noncontiguous else (3, 3, 3, 1))
 
 
 @pytest.mark.parametrize(
