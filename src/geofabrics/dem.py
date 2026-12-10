@@ -2940,7 +2940,7 @@ class PatchDem(LidarBase):
         else:
             roi = self.catchment_geometry.catchment
         buffered_roi = roi.buffer(patch_resolution)
-        try: # Use try catch as otherwise crash if patch does not overlap roi
+        try:  # Use try catch as otherwise crash if patch does not overlap roi
             patch = patch.rio.clip_box(*tuple(buffered_roi.total_bounds))
         except (
             rioxarray.exceptions.NoDataInBounds,
@@ -2983,7 +2983,7 @@ class PatchDem(LidarBase):
                 clip_mask(patch, buffered_roi.geometry, self.chunk_size)
             )
             patch = patch.reindex_like(self._dem, fill_value=numpy.nan)
-        elif chunked:  
+        elif chunked:
             # Expect xarray dims (y, x), not (x, y) as default for rioxarray
             self.logger.info(
                 "\t\t\tInterpolate with dask parallelisation at chunk size"
