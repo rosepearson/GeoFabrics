@@ -2977,7 +2977,7 @@ class PatchDem(LidarBase):
         self.logger.info(f"\t\tAdd data from coarse DEM: {patch_path.name}")
 
         # Check if same resolution
-        if aligned: # Reindex is  cheap so don't check if top or bottom
+        if aligned:  # Reindex is  cheap so don't check if top or bottom
             self.logger.info("\t\t\tGrid aligned so do a straight reindex")
             patch = patch.where(
                 clip_mask(patch, buffered_roi.geometry, self.chunk_size)
