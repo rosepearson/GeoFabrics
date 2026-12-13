@@ -19,6 +19,7 @@ from geofabrics import processor
 from tests import base_test
 
 
+@pytest.mark.live_osm
 class Test(base_test.Test):
     """A class to test the basic waterway elevation estimation functionality
     contained in processor.RiverBathymetryGenerator.

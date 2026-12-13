@@ -20,6 +20,7 @@ from geofabrics import processor
 from tests import base_test
 
 
+@pytest.mark.live_osm
 class Test(base_test.Test):
     """A class to test the basic processor class Processor functionality for remote
     tiles by downloading files from

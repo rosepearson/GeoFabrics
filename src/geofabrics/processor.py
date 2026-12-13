@@ -2908,7 +2908,7 @@ class RiverBathymetryGenerator(BaseProcessor):
         # Ensure the OSM line is defined mouth to upstream
         if (
             start_split_length > end_split_length
-            or start_split_length >= float(osm_channel.length) / 2
+            or start_split_length >= float(osm_channel.length.item()) / 2
         ):
             # Reverse direction of the geometry
             osm_channel.loc[0, "geometry"] = shapely.geometry.LineString(
