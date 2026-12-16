@@ -674,12 +674,6 @@ class DemBase(abc.ABC):
             )
         else:
             chunk_region_to_tile = region_to_rasterise
-        # remove any subpixel polygons
-        chunk_region_to_tile = chunk_region_to_tile[
-            chunk_region_to_tile.area
-            > self.catchment_geometry.resolution * self.catchment_geometry.resolution
-        ]
-
         return chunk_region_to_tile
 
 
@@ -1113,15 +1107,8 @@ class HydrologicallyConditionedDem(DemBase):
             delayed_chunked_x = []
             for j, dim_x in enumerate(chunked_dim_x):
                 self.logger.debug(f"\tLiDAR chunk {[i, j]}")
-                # Check ROI to tile
-                chunk_region_to_tile = self._define_chunk_region(
-                    region_to_rasterise=region_to_rasterise,
-                    dim_x=dim_x,
-                    dim_y=dim_y,
-                    radius=0,
-                )
                 output_mask = no_values_mask.sel(x=dim_x, y=dim_y).values
-                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
+                if not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1525,15 +1512,8 @@ class HydrologicallyConditionedDem(DemBase):
             delayed_chunked_x = []
             for j, dim_x in enumerate(chunked_dim_x):
                 self.logger.debug(f"\tLiDAR chunk {[i, j]}")
-                # Check ROI to tile
-                chunk_region_to_tile = self._define_chunk_region(
-                    region_to_rasterise=region_to_rasterise,
-                    dim_x=dim_x,
-                    dim_y=dim_y,
-                    radius=0,
-                )
                 output_mask = region_mask.sel(x=dim_x, y=dim_y).values
-                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
+                if not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
@@ -1786,15 +1766,8 @@ class HydrologicallyConditionedDem(DemBase):
             delayed_chunked_x = []
             for j, dim_x in enumerate(chunked_dim_x):
                 self.logger.debug(f"\tLiDAR chunk {[i, j]}")
-                # Check ROI to tile
-                chunk_region_to_tile = self._define_chunk_region(
-                    region_to_rasterise=region_to_rasterise,
-                    dim_x=dim_x,
-                    dim_y=dim_y,
-                    radius=0,
-                )
                 output_mask = polygon_mask.sel(x=dim_x, y=dim_y).values
-                if chunk_region_to_tile.area.sum() == 0 or not output_mask.any():
+                if not output_mask.any():
                     self.logger.debug("\t\tReturning empty tile as out of RIO")
                     delayed_chunked_x.append(
                         dask.array.full(
