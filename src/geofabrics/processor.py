@@ -147,10 +147,10 @@ class BaseProcessor(abc.ABC):
         # Ensure no sensitive key information is included in the instructions.
         cleaned_instructions = copy.deepcopy(self.instructions)
         if "datasets" in cleaned_instructions:
-            for data_type in cleaned_instructions["datasets"].keys():
-                for data_service in cleaned_instructions["datasets"][data_type].keys():
-                    if "key" in data_service:
-                        cleaned_instructions["datasets"][data_type]["key"].pop()
+            for services in cleaned_instructions["datasets"].values():
+                for service in services.values():
+                    if isinstance(service, dict):
+                        service.pop("key", None)
         metadata = {
             "library_name": "GeoFabrics",
             "library_version": version.__version__,
@@ -640,54 +640,16 @@ class BaseProcessor(abc.ABC):
                                 vector.to_file(layer_file)
                                 paths.append(layer_file)
                 elif data_type == "raster":
-                    # simplify the bounding_polygon geometry
-                    if bounding_polygon is not None:
-                        bounds = bounding_polygon.bounds
-                        bounds = shapely.geometry.Polygon(
-                            [
-                                (bounds["minx"].min(), bounds["miny"].min()),
-                                (bounds["maxx"].max(), bounds["miny"].min()),
-                                (bounds["maxx"].max(), bounds["maxy"].max()),
-                                (bounds["minx"].min(), bounds["maxy"].max()),
-                            ]
-                        )
-                        bounding_polygon = geopandas.GeoDataFrame(
-                            geometry=[bounds], crs=bounding_polygon.crs
-                        )
-                    raster_dir = cache_dir / "raster" / subfolder
-                    raster_dir.parent.mkdir(parents=True, exist_ok=True)
-                    fetcher = data_services[data_service](
-                        key=api_key,
-                        bounding_polygon=bounding_polygon,
-                        cache_path=raster_dir,
-                    )
-
                     api_instruction = self.instructions["datasets"][data_type][
                         data_service
                     ][key]
-
-                    self.logger.info(
-                        f"Downloading rater layers {api_instruction['layers']} from"
-                        f" the {data_service} data service"
+                    paths.extend(
+                        self._get_raster_layer_paths(
+                            data_services[data_service],
+                            api_key,
+                            api_instruction["layers"],
+                        )
                     )
-
-                    # Cycle through all layers specified & add to the path list
-                    for layer in api_instruction["layers"]:
-                        # Check for cached output and otherwise download
-                        if len(list((raster_dir / str(layer)).glob("*.tif"))) > 0:
-                            logging.info(
-                                f"Using cached raster layer {layer} from {raster_dir}"
-                            )
-                            for raster_path in (raster_dir / str(layer)).glob("*.tif"):
-                                paths.append(raster_path)
-                        else:
-                            logging.info(
-                                f"Downloading raster layer {layer} from {data_service}"
-                            )
-                            # Download each layer in turn & add to paths list
-                            raster_paths = fetcher.run(layer)
-                            for raster_path in raster_paths:
-                                paths.append(raster_path)
 
         if required and len(paths) == 0:
             raise Exception(
@@ -696,6 +658,157 @@ class BaseProcessor(abc.ABC):
                 "or in the `datasets. Please add then re-run."
             )
         return paths
+
+    def _get_raster_layer_paths(
+        self, fetcher_class, api_key: str, layers: list
+    ) -> list:
+        """Resolve raster layers from the existing cache before contacting an API."""
+        bounding_polygon = None
+        if self.catchment_geometry is not None:
+            bounding_polygon = geopandas.GeoDataFrame(
+                geometry=[
+                    shapely.geometry.box(
+                        *self.catchment_geometry.catchment.total_bounds
+                    )
+                ],
+                crs=self.catchment_geometry.catchment.crs,
+            )
+        base_dir = self.get_instruction_path("local_cache")
+        subfolder = self.get_instruction_path("subfolder").relative_to(base_dir)
+        raster_dir = self.get_instruction_path("downloads") / "raster" / subfolder
+        paths = []
+        raster_dir.parent.mkdir(parents=True, exist_ok=True)
+        fetcher = fetcher_class(
+            key=api_key,
+            bounding_polygon=bounding_polygon,
+            cache_path=raster_dir,
+        )
+        for layer in layers:
+            cached = list((raster_dir / str(layer)).glob("*.tif"))
+            if cached:
+                self.logger.info(f"Using cached raster layer {layer} from {raster_dir}")
+                paths.extend(cached)
+                continue
+            self.logger.info(f"Downloading raster layer {layer}")
+            paths.extend(fetcher.run(layer))
+        return paths
+
+    def get_lidar_dem_datasets_info(self) -> dict:
+        """Resolve named local and LINZ LiDAR DEMs without losing dataset identity."""
+        datasets = {}
+
+        raster_datasets = self.instructions.get("datasets", {}).get("raster", {})
+        local = raster_datasets.get("local", {})
+        if not isinstance(local, dict):
+            raise TypeError("If it exists, datasets.raster.local must be a dictionary.")
+        if "lidar_dems" in local:
+            config = local["lidar_dems"]
+            if not isinstance(config, dict):
+                raise TypeError(
+                    "If it exists, datasets.raster.local.lidar_dems must be a dictionary."
+                )
+
+            folders = config.get("paths", [])
+            names = config.get("names", [])
+            if not isinstance(folders, list) or any(
+                not isinstance(folder, str) or not folder.strip() for folder in folders
+            ):
+                raise ValueError(
+                    "Local LiDAR DEM paths must be a list of folder paths."
+                )
+            if not isinstance(names, list):
+                raise ValueError("Local LiDAR DEM names must be a list.")
+            if len(names) != len(folders):
+                raise ValueError(
+                    "Local LiDAR DEM paths and names must have the same length."
+                )
+            if any(not isinstance(name, str) or not name.strip() for name in names):
+                raise ValueError("Local LiDAR DEM names must be nonempty strings.")
+            if len(set(names)) != len(names):
+                raise ValueError("Local LiDAR DEM names must be unique.")
+            for name, folder in zip(names, folders):
+                crs = config.get("crs")
+                if (
+                    not isinstance(crs, dict)
+                    or set(crs) != {"horizontal", "vertical"}
+                    or crs != self.get_crs()
+                ):
+                    raise ValueError(
+                        f"LiDAR DEM {name} must declare horizontal and vertical CRS "
+                        "matching the output; reprojection is not supported."
+                    )
+                directory = pathlib.Path(folder)
+                if not directory.is_absolute():
+                    directory = self.get_instruction_path("subfolder") / directory
+                if not directory.exists():
+                    raise FileNotFoundError(f"LiDAR DEM {name} folder: {directory}")
+                if not directory.is_dir():
+                    raise NotADirectoryError(f"LiDAR DEM {name} folder: {directory}")
+                paths = sorted(
+                    path.resolve()
+                    for path in directory.rglob("*")
+                    if path.is_file() and path.suffix.lower() in {".tif", ".tiff"}
+                )
+                if not paths:
+                    self.logger.warning(
+                        f"No GeoTIFF files found for LiDAR DEM {name}: {directory}. "
+                        "Skipping dataset."
+                    )
+                    continue
+                datasets[name] = {"file_paths": paths, "crs": crs, "type": "raster"}
+
+        linz = raster_datasets.get("linz", {})
+        if "lidar_dems" in linz:
+            config = linz["lidar_dems"]
+            if not isinstance(config, dict):
+                raise ValueError(
+                    "datasets.raster.linz.lidar_dems must be a dictionary."
+                )
+            layers = config.get("layers", [])
+            names = config.get("names", [])
+            if not isinstance(layers, list) or any(
+                type(layer) is not int or layer <= 0 for layer in layers
+            ):
+                raise ValueError(
+                    "LINZ LiDAR DEM layers must be a list of positive integers."
+                )
+            if not isinstance(names, list):
+                raise ValueError("LINZ LiDAR DEM names must be a list.")
+            if len(names) != len(layers):
+                raise ValueError(
+                    "LINZ LiDAR DEM layers and names must have the same length."
+                )
+            if any(not isinstance(name, str) or not name.strip() for name in names):
+                raise ValueError("LINZ LiDAR DEM names must be nonempty strings.")
+            if len(set(names)) != len(names):
+                raise ValueError("LINZ LiDAR DEM names must be unique.")
+            for name, layer in zip(names, layers):
+                if name in datasets:
+                    raise ValueError(f"Duplicate LiDAR DEM dataset name: {name}.")
+                crs = config.get("crs")
+                if (
+                    not isinstance(crs, dict)
+                    or set(crs) != {"horizontal", "vertical"}
+                    or crs != self.get_crs()
+                ):
+                    raise ValueError(
+                        f"LiDAR DEM {name} must declare horizontal and vertical CRS "
+                        "matching the output; reprojection is not supported."
+                    )
+                api_key = linz.get("key")
+                if not isinstance(api_key, str) or not api_key:
+                    raise ValueError("datasets.raster.linz.key must be specified.")
+                paths = self._get_raster_layer_paths(
+                    geoapis.raster.Linz, api_key, [layer]
+                )
+                if not paths:
+                    raise ValueError(f"No raster files recovered for LiDAR DEM {name}.")
+                datasets[name] = {
+                    "file_paths": [pathlib.Path(path).resolve() for path in paths],
+                    "crs": crs,
+                    "type": "raster",
+                }
+        return datasets
 
     def get_lidar_dataset_crs(self, data_service, dataset_name) -> dict:
         """Checks to see if source CRS of an associated LiDAR dataset has be specified
@@ -742,7 +855,7 @@ class BaseProcessor(abc.ABC):
             )
             return None
 
-    def get_lidar_datasets_info(self) -> dict:
+    def get_lidar_datasets_info(self, include_rasters: bool = False) -> dict:
         """Return LiDAR file paths and their optional CRS and tile index as a
         dictionary. Extract this information from the instruction file as well
         as any API responses.
@@ -759,6 +872,7 @@ class BaseProcessor(abc.ABC):
         entry from ``data_paths``.
         """
 
+        raster_datasets = self.get_lidar_dem_datasets_info() if include_rasters else {}
         # Store dataset information in a dictionary of dictionaries
         lidar_datasets_info = {}
         data_type = "lidar"
@@ -882,8 +996,10 @@ class BaseProcessor(abc.ABC):
                 self.instructions["dataset_mapping"] = {}
             if "lidar" not in self.instructions["dataset_mapping"]:
                 self.instructions["dataset_mapping"]["lidar"] = {"local_files": 1}
-        elif len(lidar_datasets_info) == 0 and not self.check_instruction_path(
-            "lidar_files"
+        elif (
+            len(lidar_datasets_info) == 0
+            and not self.check_instruction_path("lidar_files")
+            and not raster_datasets
         ):
             self.logger.warning(
                 "No LiDAR datasets or `lidar_files` have been "
@@ -895,6 +1011,12 @@ class BaseProcessor(abc.ABC):
                 "Full LiDAR datasets have been specified as well as "
                 "`lidar_files`. The `lidar_files` will be ignored."
             )
+        duplicates = lidar_datasets_info.keys() & raster_datasets.keys()
+        if duplicates:
+            raise ValueError(
+                f"Point-cloud and LiDAR DEM dataset names must be unique: {duplicates}."
+            )
+        lidar_datasets_info.update(raster_datasets)
         # Ensure the data_mapping exists and matches the datasets
         if len(lidar_datasets_info) > 0:
             if (
@@ -904,36 +1026,45 @@ class BaseProcessor(abc.ABC):
                 # Either create if only one dataset or raise and error if many
                 if len(lidar_datasets_info) == 1:
                     # only one dataset so can unabiguously create a dataset mapping
-                    if "dataset_mapping" not in self.instructions:
-                        self.instructions["dataset_mapping"] = {
-                            "lidar": {list(lidar_datasets_info.keys())[0]: 1}
-                        }
+                    self.instructions.setdefault("dataset_mapping", {})["lidar"] = {
+                        next(iter(lidar_datasets_info)): 1
+                    }
                 else:
-                    raise Exception(
-                        "A lidar dataset mapping mut be specified in "
-                        "the instructions if there are mutliple LiDAR "
-                        "datasets. See the GitHub wiki."
+                    raise ValueError(
+                        "A dataset_mapping.lidar must be specified when there "
+                        "are multiple point-cloud or LiDAR DEM datasets."
                     )
 
             # Ensure all lidar dataset names are included in the mapping
             lidar_dataset_mapping = self.instructions["dataset_mapping"]["lidar"]
-            if len(lidar_datasets_info) < len(
-                lidar_datasets_info.keys() & lidar_dataset_mapping.keys()
-            ):
-                raise Exception(
-                    "One of the LiDAR dataset names is missingfrom the LiDAR "
-                    f"dataset mapping. Dataset name are: "
+            if not isinstance(lidar_dataset_mapping, dict):
+                raise TypeError("dataset_mapping.lidar must be a dictionary.")
+            if lidar_datasets_info.keys() - lidar_dataset_mapping.keys():
+                raise ValueError(
+                    "One of the LiDAR dataset names is missing from the LiDAR "
+                    f"dataset mapping. Dataset names are: "
                     f"{lidar_datasets_info.keys()}, and the mappings are: "
                     f"{lidar_dataset_mapping.keys()}"
                 )
             # Check the reserved '-1' code for 'no LiDAR' isn't already used
             no_lidar = dem.DemBase.SOURCE_CLASSIFICATION["no data"]
             if no_lidar in lidar_dataset_mapping.values():
-                raise Exception(
+                raise ValueError(
                     f"The mapping value of {no_lidar} is reserved for "
                     "no lidar data. Please select a different "
                     f"mapping value. {lidar_dataset_mapping}"
                 )
+            if include_rasters and raster_datasets:
+                identifiers = [
+                    lidar_dataset_mapping[name] for name in lidar_datasets_info
+                ]
+                if any(type(value) is not int for value in identifiers):
+                    raise ValueError("LiDAR dataset IDs must be integers.")
+                if len(set(identifiers)) != len(identifiers):
+                    raise ValueError(
+                        "Point-cloud and LiDAR DEM dataset IDs must be unique "
+                        "to define their shared priority order."
+                    )
 
             # Sort the lidar_dataset_mapping by value and drop any extra datasets names
             lidar_dataset_order = [
@@ -1038,7 +1169,7 @@ class BaseProcessor(abc.ABC):
 
 
 class RawLidarDemGenerator(BaseProcessor):
-    """Create a DEM from LiDAR and, optionally, a coarse DEM.
+    """Create a DEM from point clouds, LiDAR DEMs and optional coarse DEMs.
 
     The data sources and pipeline are defined in the JSON instruction file.
 
@@ -1053,13 +1184,13 @@ class RawLidarDemGenerator(BaseProcessor):
         self.debug = debug
 
     def run(self):
-        """Generate a raw DEM from LiDAR.
+        """Generate a raw DEM from point clouds and LiDAR-derived rasters.
 
         Multiple LiDAR datasets and tiles are supported. See
         ``get_lidar_datasets_info`` for how their files are selected.
         """
 
-        self.logger.info("Create a raw DEM layer from LiDAR.")
+        self.logger.info("Create a raw DEM layer from LiDAR inputs.")
 
         # Ensure the results folder has been created
         self.create_results_folder()
@@ -1068,7 +1199,7 @@ class RawLidarDemGenerator(BaseProcessor):
         self.catchment_geometry = self.create_catchment()
 
         # Get LiDAR data file-list - this may involve downloading lidar files
-        lidar_datasets_info = self.get_lidar_datasets_info()
+        lidar_datasets_info = self.get_lidar_datasets_info(include_rasters=True)
 
         # Get the drop_offshore_lidar selection for each dataset
         drop_offshore_lidar = self.get_instruction_general("drop_offshore_lidar")
@@ -1085,6 +1216,14 @@ class RawLidarDemGenerator(BaseProcessor):
                 "'drop_offshore_lidar' must be a bool or dict but "
                 f"is type {type(drop_offshore_lidar)}"
             )
+        else:
+            for name in lidar_datasets_info["lidar_dataset_order"]:
+                if name not in drop_offshore_lidar or not isinstance(
+                    drop_offshore_lidar[name], bool
+                ):
+                    raise ValueError(
+                        f"drop_offshore_lidar must specify a boolean for dataset {name}."
+                    )
 
         # Create folder for caching raw DEM files during DEM generation
         temp_folder = self.setup_temp_folder()
@@ -1118,16 +1257,19 @@ class RawLidarDemGenerator(BaseProcessor):
             self.logger.info(f"Dask client: {client}")
             self.logger.info(f"Dask dashboard: {client.dashboard_link}")
 
-            # Load in LiDAR tiles
+            # Both input types follow the same dataset priority order.
             for dataset_name in lidar_datasets_info["lidar_dataset_order"]:
                 dataset_info = lidar_datasets_info[dataset_name]
                 dataset_info["name"] = dataset_name
-                status = raw_dem.add_lidar(
-                    lidar_dataset_info=dataset_info,
-                    lidar_classifications_to_keep=self.get_instruction_general(
-                        "lidar_classifications_to_keep"
-                    ),
-                )
+                if dataset_info.get("type") == "raster":
+                    status = raw_dem.add_lidar_dem(dataset_info)
+                else:
+                    status = raw_dem.add_lidar(
+                        lidar_dataset_info=dataset_info,
+                        lidar_classifications_to_keep=self.get_instruction_general(
+                            "lidar_classifications_to_keep"
+                        ),
+                    )
 
                 # Save a cached copy of DEM to temporary memory cache
                 if status:

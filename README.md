@@ -45,6 +45,90 @@ existing paths. Patches with no data in the requested bounding box or a
 one-dimensional clipped result are skipped with a warning; other clipping and
 masking errors are reported.
 
+### LiDAR-derived raster DEM inputs
+
+The raw DEM stage can combine point clouds with single-band, axis-aligned
+LiDAR-derived GeoTIFFs, or run with raster inputs alone. Configure named local
+rasters under `datasets.raster.local.lidar_dems`, and named LINZ raster datasets under
+`datasets.raster.linz.lidar_dems`. For example, add the following alongside
+your existing `datasets.lidar` configuration:
+
+```json
+{
+    "datasets": {
+        "raster": {
+            "local": {
+                "lidar_dems": {
+                    "paths": ["../survey_a_tiles"],
+                    "names": ["Survey_A"],
+                    "crs": {"horizontal": 2193, "vertical": 7839}
+                }
+            },
+            "linz": {
+                "key": "<API key>",
+                "lidar_dems": {
+                    "layers": [12345],
+                    "names": ["Survey_B"],
+                    "crs": {"horizontal": 2193, "vertical": 7839}
+                }
+            }
+        }
+    },
+    "dataset_mapping": {
+        "lidar": {
+            "Survey_A": 15,
+            "PointCloudSurvey": 20,
+            "Survey_B": 63
+        }
+    }
+}
+```
+
+Replace the illustrative survey names and LINZ layer ID with your inputs.
+`PointCloudSurvey` must be configured under `datasets.lidar`; omit its mapping
+if it is not used. Local folders are relative to `data_paths.local_cache` plus
+`data_paths.subfolder`, as with other input paths.
+
+Point clouds and LiDAR DEMs share `dataset_mapping.lidar`: lower integer IDs
+have higher priority, and later datasets fill only missing elevations. Named
+datasets and their IDs must be unique across both input types. A mapping is
+generated automatically for a single dataset. For local LiDAR DEMs, `paths`
+and `names` are equal-length lists pairing folders with dataset names; all
+folders share the declared CRS. GeoTIFF tiles (`.tif` or `.tiff`) are found
+recursively and processed in sorted path order; the first valid value wins.
+Folders without GeoTIFF tiles are skipped with a warning.
+For LINZ LiDAR DEMs, `layers` and `names` must be lists of equal length.
+An empty configuration or empty lists specify no datasets. Each name identifies
+the layer in the same position; a layer may
+contain multiple files. Names must be unique, and all listed layers share the
+declared CRS. Their priority comes from `dataset_mapping.lidar`, not list order.
+
+Each raster dataset must declare both CRS components matching `output.crs`.
+The encoded horizontal CRS, when present, must agree with that declaration;
+vertical datum compatibility is the caller's responsibility. No automatic
+reprojection or vertical conversion is performed. Coincident grids retain
+source values directly; other grids use linear interpolation at target cell
+centres, not averaging of finer cells. NoData remains missing where the
+interpolation has no valid result, allowing lower-priority inputs to fill it.
+No tile index is required: raster bounds identify overlapping tiles, and
+chunked interpolation reads bounded source windows for eligible target chunks.
+
+`general.drop_offshore_lidar` applies to both input types, as either a boolean
+or a dictionary containing each configured dataset. Existing catchment,
+foreshore and final clipping rules apply. Point classification and elevation
+range filtering remain point-cloud settings. Coarse DEMs still run afterwards
+with their existing gap-buffer and fallback rules.
+
+Raster-derived cells use `data_source` classification `"LiDAR DEM": 10` and
+retain their dataset ID in `lidar_source`; no extra full-grid source layer is
+added. Save/reload checkpoints remain after each dataset. Raster elevation
+inputs do not supply the point-cloud height statistics used for roughness:
+configure point clouds or use the existing roughness defaults/other inputs.
+
+LINZ LiDAR DEMs reuse the existing
+`downloads/raster/<subfolder>/<layer ID>` cache layout. Fully cached layers
+do not require an API connection.
+
 ## Documentation
 ### Wiki
 For detailed instructions on installation, usage, and testing please check out the repo [wiki](https://github.com/rosepearson/GeoFabrics/wiki).
@@ -73,6 +157,11 @@ sources open or prevent temporary filenames being reused within a run.
 
 ### API documentation
 For auto-generated API documentation, checkout the repo [pages](https://rosepearson.github.io/GeoFabrics).
+
+API documentation uses Sphinx AutoAPI to parse the source without importing the
+runtime package. The Pages job installs `docs/requirements.txt`, not GeoFabrics
+and its native geospatial dependencies. To build locally, install those
+requirements and run `python -m sphinx -b html docs docs/_build/html`.
 
 ## Contributions
 Please see our [Issue Tracker](https://github.com/rosepearson/GeoFabrics/issues) for details on coming features and additions to the software.
