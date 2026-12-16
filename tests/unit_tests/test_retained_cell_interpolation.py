@@ -145,6 +145,24 @@ def test_chunk_region_preserves_roi_holes_and_exclusions(radius):
     assert not crop.contains(Point(-1000, 100)).any()
 
 
+@pytest.mark.parametrize("radius", [0, 1])
+def test_chunk_region_retains_small_intersection(radius):
+    instance = object.__new__(dem.HydrologicallyConditionedDem)
+    instance._raw_dem = None
+    instance._dem = None
+    instance.catchment_geometry = SimpleNamespace(
+        resolution=4, crs={"horizontal": 2193}
+    )
+    region = geopandas.GeoDataFrame(geometry=[box(6.9, 6.9, 7.1, 7.1)], crs=2193)
+
+    crop = instance._define_chunk_region(
+        region, numpy.array([4, 8]), numpy.array([4, 8]), radius
+    )
+
+    assert crop.area.sum() > 0
+    assert crop.contains(Point(7, 7)).any()
+
+
 @pytest.mark.parametrize("method", ["mean", "idw", "linear", "rbf", "count"])
 def test_masked_elevation_chunk_matches_full_grid(points, options, monkeypatch, method):
     points = points[
@@ -932,3 +950,75 @@ def test_hydrological_workflow_uses_its_final_mask(points, monkeypatch, tmp_path
     label = 2 if kind == "ocean" else 3
     numpy.testing.assert_array_equal(result.data_source, numpy.where(filled, label, 9))
     numpy.testing.assert_array_equal(result.lidar_source, numpy.where(filled, -1, 8))
+
+
+@pytest.mark.parametrize("kind", ["polygon", "polygon_nearest", "ocean"])
+@pytest.mark.parametrize("chunk_size", [1, 2, 3])
+def test_hydrological_features_keep_cells_at_chunk_edges(
+    points, monkeypatch, tmp_path, kind, chunk_size
+):
+    x = numpy.array([2.0, 6.0, 10.0])
+    y = numpy.array([10.0, 6.0, 2.0])
+    initial = numpy.full((3, 3), numpy.nan if kind == "ocean" else 10.0)
+    dataset = xarray.Dataset(
+        {
+            "z": (("y", "x"), dask.array.from_array(initial, chunks=(2, 2))),
+            "data_source": (("y", "x"), numpy.zeros((3, 3))),
+            "lidar_source": (("y", "x"), numpy.full((3, 3), -1.0)),
+        },
+        coords={"x": x, "y": y},
+    ).rio.write_crs(2193)
+    polygon = geopandas.GeoDataFrame(geometry=[box(5.9, 5.9, 12, 12)], crs=2193)
+    expected_mask = dem.clip_mask(dataset.z, polygon.geometry, None).values
+    points = points.copy()
+    points["X"] += 6
+    points["Y"] += 6
+    points["Z"] = 42
+
+    instance = object.__new__(dem.HydrologicallyConditionedDem)
+    instance._dem = dataset
+    instance._raw_dem = None
+    instance.logger = logging.getLogger(__name__)
+    instance.chunk_size = chunk_size
+    instance.catchment_geometry = SimpleNamespace(
+        crs={"horizontal": 2193, "vertical": 7839}, resolution=4
+    )
+    monkeypatch.setattr(
+        instance, "_write_netcdf_conventions_in_place", lambda *args: None
+    )
+    monkeypatch.setattr(instance, "calculate_offshore_no_data", lambda: polygon)
+    monkeypatch.setattr(
+        dem.pdal, "Pipeline", lambda *args: SimpleNamespace(execute=lambda: None)
+    )
+    monkeypatch.setattr(
+        dem, "delayed_load_tiles_in_chunk", dask.delayed(lambda **kwargs: points)
+    )
+    elevations = SimpleNamespace(
+        polygons=polygon, points_array=points, points={"width": numpy.array([2.0])}
+    )
+    if kind == "polygon":
+        instance.add_points_within_polygon_chunked(
+            elevations, "mean", tmp_path, "waterways", include_edges=False
+        )
+        source = 4
+    elif kind == "polygon_nearest":
+        instance.add_points_within_polygon_nearest_chunked(
+            elevations, "mean", tmp_path, "lakes", 3, include_edges=False
+        )
+        source = 9
+    else:
+        instance.interpolate_ocean_chunked(
+            SimpleNamespace(sample=lambda: points),
+            tmp_path,
+            3,
+            use_edge=False,
+            buffer=0,
+            method="mean",
+        )
+        source = 2
+
+    result = instance._dem.compute(scheduler="synchronous")
+    numpy.testing.assert_array_equal(result.z, numpy.where(expected_mask, 42, initial))
+    numpy.testing.assert_array_equal(
+        result.data_source, numpy.where(expected_mask, source, 0)
+    )

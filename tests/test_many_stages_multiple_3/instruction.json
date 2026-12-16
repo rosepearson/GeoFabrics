@@ -1,0 +1,112 @@
+{
+	"default": {
+		"output": {
+			"crs": {
+				"horizontal": 2193,
+				"vertical": 7839
+			},
+			"grid_params": {
+				"resolution": 2
+			}
+		},
+		"processing": {
+			"chunk_size": 500,
+			"number_of_cores": 2,
+			"memory_limit": "5GiB"
+		},
+		"data_paths": {
+			"local_cache": "tests/test_many_stages_multiple_3/data",
+			"subfolder": "results",
+			"extents": "catchment.geojson",
+			"land": "catchment.geojson",
+			"result_dem": "test_dem.nc"
+		},
+		"dataset_mapping": {
+			"lidar": {
+				"NZ21_Kapiti": 1,
+				"Wellington_2013": 2
+			}
+		},
+		"general": {
+			"drop_offshore_lidar": true,
+			"interpolation": {
+				"no_data": null
+			}
+		}
+	},
+	"dem": {
+		"datasets": {
+			"raster": {
+				"linz": {
+					"lidar_dems": {
+						"layers": [
+							53621
+						],
+						"names": [
+							"Wellington_2013"
+						],
+						"crs": {
+							"horizontal": 2193,
+							"vertical": 7839
+						}
+					}
+				}
+			},
+			"lidar": {
+				"open_topography": {
+					"NZ21_Kapiti": true
+				}
+			}
+		},
+		"general": {
+			"lidar_classifications_to_keep": [
+				2
+			]
+		}
+	},
+	"roughness": {
+		"data_paths": {
+			"result_geofabric": "test_geofabric.nc",
+			"benchmark": "benchmark.nc"
+		},
+		"datasets": {
+			"lidar": {
+				"open_topography": {
+					"Wellington_2013": {
+						"crs": {
+							"horizontal": 2193,
+							"vertical": 7839
+						}
+					},
+					"NZ21_Kapiti": true
+				}
+			},
+			"raster": {
+				"linz": {
+					"lidar_dems": {}
+				}
+			}
+		},
+		"general": {
+			"lidar_classifications_to_keep": [
+				1,
+				2,
+				4,
+				9
+			]
+		},
+		"roughness": {
+			"default_values": {
+				"land": 0.014,
+				"ocean": 0.004,
+				"waterways": 0.004,
+				"rivers": 0.004,
+				"minimum": 0.00001,
+				"maximum": 0.5,
+				"paved": 0.011,
+				"unpaved": 0.001
+			},
+			"roads": {}
+		}
+	}
+}
